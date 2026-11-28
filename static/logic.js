@@ -29,10 +29,28 @@ function debounce(fn, ms) {
     };
 }
 
+// Fit mode: given the container width, the video's natural aspect ratio and
+// the available height (as a fraction of the viewport), compute the CSS
+// width to use. Returns a px-string for letterboxing (gallery-stage), or
+// "100%" when the video is already wide enough to fill the container.
+function fitWidth(containerWidth, naturalW, naturalH, availableHeight) {
+    if (!containerWidth || naturalW <= 0 || naturalH <= 0) return "100%";
+    const aspect = naturalW / naturalH;
+    const maxW = Math.min(containerWidth, availableHeight * aspect);
+    if (maxW < containerWidth) return maxW + "px";
+    return "100%";
+}
+
+// Fit mode: whether the video should be letterboxed (center-aligned) or
+// fill the container width.
+function shouldCenter(containerWidth, naturalW, naturalH, availableHeight) {
+    return fitWidth(containerWidth, naturalW, naturalH, availableHeight) !== "100%";
+}
+
 if (typeof window !== "undefined") {
-    window.AppLogic = { DETAIL_HOME, VALID_TABS, restoreSavedTab, homeForTab, persistedHomeForTab, debounce };
+    window.AppLogic = { DETAIL_HOME, VALID_TABS, restoreSavedTab, homeForTab, persistedHomeForTab, debounce, fitWidth, shouldCenter };
 }
 
 if (typeof module !== "undefined" && module.exports) {
-    module.exports = { DETAIL_HOME, VALID_TABS, restoreSavedTab, homeForTab, persistedHomeForTab, debounce };
+    module.exports = { DETAIL_HOME, VALID_TABS, restoreSavedTab, homeForTab, persistedHomeForTab, debounce, fitWidth, shouldCenter };
 }

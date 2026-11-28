@@ -13,6 +13,8 @@ let favFilter = false;
 let queue = [];
 let speakers = [];
 let castVolume = 50;
+// Whether the cast panel below the player is open.
+let castPanelOpen = false;
 
 // Elements
 const links = document.querySelectorAll(".tab-link");
@@ -102,6 +104,9 @@ function renderVideoMeta(metaEl, v) {
 function loadPlayer(playerEl, v, metaEl) {
     if (!v.m3u8) {
         playerEl.style.display = "none";
+        if (playerEl.id === "video-player") {
+            document.getElementById("video-controls").style.display = "none";
+        }
         metaEl.innerHTML +=
             "<p style='color:#ff5d5d;'>Not playable (conversion failed or unsupported codec).</p>";
         return;
@@ -125,28 +130,28 @@ function loadPlayer(playerEl, v, metaEl) {
 }
 
 // Scale the player to fit its container while preserving aspect ratio.
+// In fill mode the wrap CSS handles sizing (object-fit cover), so this
+// is a no-op there.
 function fitVideo(player) {
     if (!player || player.style.display === "none") return;
     const wrap = player.parentElement;
-    if (wrap && wrap.classList && wrap.classList.contains("fill-active")) return;
+    if (!wrap || wrap.classList.contains("fill-active")) return;
     const containerWidth = wrap.clientWidth || window.innerWidth;
-    const naturalW = player.videoWidth || 0;
-    const naturalH = player.videoHeight || 0;
-    if (naturalW > 0 && naturalH > 0) {
-        const aspect = naturalW / naturalH;
-        const availableHeight = window.innerHeight * 0.78;
-        const maxW = Math.min(containerWidth, availableHeight * aspect);
-        if (maxW < containerWidth) {
-            player.style.width = maxW + "px";
-            player.style.marginLeft = "auto";
-            player.style.marginRight = "auto";
-        } else {
-            player.style.width = "100%";
-            player.style.marginLeft = "";
-            player.style.marginRight = "";
-        }
-    } else {
+    const availableHeight = window.innerHeight * 0.78;
+    const width = AppLogic.fitWidth(
+        containerWidth,
+        player.videoWidth || 0,
+        player.videoHeight || 0,
+        availableHeight
+    );
+    if (width === "100%") {
         player.style.width = "100%";
+        player.style.marginLeft = "";
+        player.style.marginRight = "";
+    } else {
+        player.style.width = width;
+        player.style.marginLeft = "auto";
+        player.style.marginRight = "auto";
     }
 }
 
@@ -394,13 +399,15 @@ function loadVideo(id) {
     // Fit/fill modes (#12). Fit = contain the video centered; Fill = let it
     // fill the available space (object-fit cover).
     const wrap = document.getElementById("video-wrap");
+    const fitBtn = document.getElementById("fit-btn");
+    const fillBtn = document.getElementById("fill-btn");
     function setFill(fill) {
         wrap.classList.toggle("fill-active", fill);
-        document.getElementById("fit-btn").classList.toggle("active", !fill);
-        document.getElementById("fill-btn").classList.toggle("active", fill);
-        document.getElementById("fit-btn").setAttribute("aria-pressed", String(!fill));
-        document.getElementById("fill-btn").setAttribute("aria-pressed", String(fill));
-        // Clear inline sizing from the fit-mode logic; CSS handles it.
+        fitBtn.classList.toggle("active", !fill);
+        fillBtn.classList.toggle("active", fill);
+        fitBtn.setAttribute("aria-pressed", String(!fill));
+        fillBtn.setAttribute("aria-pressed", String(fill));
+        // Clear inline sizing from the fit-mode logic; CSS handles filling.
         player.style.width = "";
         player.style.height = "";
         player.style.marginLeft = "";
@@ -408,8 +415,8 @@ function loadVideo(id) {
         player.style.objectFit = "";
         if (!fill) fitVideo(player);
     }
-    player.classList.remove("video-fill");
     wrap.classList.remove("fill-active");
+    castPanelOpen = false;
     document.getElementById("fit-btn").onclick = function () { setFill(false); };
     document.getElementById("fill-btn").onclick = function () { setFill(true); };
     setFill(false);
@@ -483,12 +490,21 @@ function loadSpeakers() {
 // Show a short "last seen" line for the selected speaker.
 function updateCastSection() {
     const cast = document.getElementById("video-cast");
+    const toggle = document.getElementById("cast-toggle-btn");
     const btn = document.getElementById("cast-btn");
     const seenEl = document.getElementById("cast-last-seen");
     if (!cast) return;
-    if (!session.authenticated || !currentVideo) {
+    const canCast = session.authenticated && !!currentVideo;
+    if (toggle) {
+        toggle.style.display = canCast ? "" : "none";
+        toggle.classList.toggle("active", !!(canCast && castPanelOpen));
+        toggle.setAttribute("aria-pressed", String(!!(canCast && castPanelOpen)));
+    }
+    const showPanel = canCast && castPanelOpen;
+    if (!showPanel) {
         cast.style.display = "none";
         if (btn) btn.disabled = false;
+        if (seenEl) seenEl.textContent = "";
         return;
     }
     cast.style.display = "block";
@@ -1026,6 +1042,14 @@ function init() {
         updateCastVolumeDisplay();
     });
     document.getElementById("cast-btn").addEventListener("click", castToSpeaker);
+    const toggleCast = document.getElementById("cast-toggle-btn");
+    if (toggleCast) {
+        toggleCast.addEventListener("click", function () {
+            if (!session.authenticated || !currentVideo) return;
+            castPanelOpen = !castPanelOpen;
+            updateCastSection();
+        });
+    }
 }
 
 init();

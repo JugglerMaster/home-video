@@ -65,8 +65,25 @@
                 <video id="video-player" controls playsinline style="display:none;">
                 </video>
                 <div id="video-controls" class="video-controls" style="display:none;">
-                    <button id="fit-btn" class="fit-btn" type="button" title="Fit to screen" aria-pressed="true">Fit</button>
-                    <button id="fill-btn" class="fit-btn" type="button" title="Fill screen" aria-pressed="false">Fill</button>
+                    <button id="fit-btn" class="overlay-btn active" type="button" title="Fit to screen" aria-pressed="true" aria-label="Fit to screen">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                            <rect x="2.5" y="3.5" width="19" height="17" rx="2"/>
+                            <rect x="8.5" y="8.5" width="7" height="7" rx="1"/>
+                        </svg>
+                    </button>
+                    <button id="fill-btn" class="overlay-btn" type="button" title="Fill screen" aria-pressed="false" aria-label="Fill screen">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                            <path d="M8 3.5v3.5h-3.5M16 3.5v3.5h3.5M8 20.5v-3.5h-3.5M16 20.5v-3.5h3.5"/>
+                        </svg>
+                    </button>
+                    <button id="cast-toggle-btn" class="overlay-btn" type="button" title="Cast to speaker" aria-pressed="false" aria-label="Show cast panel">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                            <path d="M2 7v7"/>
+                            <path d="M6 9v5"/>
+                            <path d="M10 11v3"/>
+                            <rect x="14" y="3" width="8" height="12" rx="2"/>
+                        </svg>
+                    </button>
                 </div>
             </div>
             <div id="video-meta" class="meta" style="display:none;"></div>
@@ -92,6 +109,7 @@
                  Preparing the cast command; no audio is sent until the user clicks Cast. -->
             <div id="video-cast" style="display:none;">
                 <h3>Cast to speaker</h3>
+                <p class="muted">Select a speaker, set the volume, then press Cast.</p>
                 <div class="settings-row">
                     <label>Speaker
                         <select id="cast-speaker" disabled>
