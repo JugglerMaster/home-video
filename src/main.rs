@@ -1,3 +1,4 @@
+mod audio_bake;
 mod auth;
 mod cleanup;
 mod config;
@@ -18,6 +19,12 @@ fn main() {
     match cmd {
         Some("set-admin-password") => {
             if let Err(e) = set_admin_password(&args) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("bake-audio") => {
+            if let Err(e) = bake_audio_cli(&args) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
@@ -178,6 +185,50 @@ async fn cast_speaker(args: &[String]) -> anyhow::Result<()> {
         port = c.port,
     );
     Ok(())
+}
+
+/// `home-video bake-audio <videoId>` — bake a direct `.m4a` audio file for a
+/// video row (e.g. one imported before the casting feature landed) so it can
+/// be cast to a Sonos speaker. Loudly reports failures.
+fn bake_audio_cli(args: &[String]) -> anyhow::Result<()> {
+    // NOTE: usage is re-created per error to avoid panics on a cloned Error.
+    let id_str = args
+        .get(2)
+        .ok_or_else(|| anyhow::anyhow!("usage: home-video bake-audio <videoId>"))?;
+    let video_id: u64 = id_str
+        .parse::<u64>()
+        .map_err(|_| anyhow::anyhow!("invalid video id {id_str:?}"))?;
+
+    let config_path = env::var("HOME_VIDEO_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("./config.json"));
+    let cfg = config::load(&config_path)?;
+    let c = match cfg {
+        Some(c) => c,
+        None => {
+            eprintln!(
+                "No config file at {:?}. Run the setup wizard first.",
+                config_path.display()
+            );
+            return Err(anyhow::anyhow!("no config file found"));
+        }
+    };
+
+    let db_path = PathBuf::from(&c.data_dir).join("home-video.db");
+    let db = db::Db::new(&db_path)?;
+
+    match audio_bake::bake_audio_for_video(&c, &db, video_id) {
+        Ok(outcome) => {
+            println!(
+                "Baked audio for video {video_id} ({title}) ({audio_path}).",
+                video_id = outcome.video_id,
+                title = outcome.title,
+                audio_path = outcome.audio_path,
+            );
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// `home-video delete <videoId>` — delete a video and everything generated for

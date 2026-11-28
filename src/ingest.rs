@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::db::Video;
 use crate::server::AppState;
+use crate::audio_bake::bake_audio_file;
 use crate::server::ConversionItem;
 
 /// Video file extensions we recognize (case-insensitive).
@@ -357,48 +358,6 @@ pub fn hls(src: &Path, out_dir: &Path, codec: &str, settings: &ConvertSettings) 
     Ok(())
 }
 
-/// Generate a direct audio file (AAC 192k, `.m4a`) under `out_dir` for casting
-/// to UPnP/Sonos renderers (docs/plans/upnp-sonos-casting.md).
-///
-/// Audio-only, matching the web player's AAC 192k quality. Returns the relative
-/// filename on success, `None` on failure (best-effort: a failed bake must not
-/// abort ingest). The source is read-only; the output goes to `out_dir`.
-fn bake_audio(src: &Path, out_dir: &Path, video_id: u64) -> Result<Option<String>> {
-    let out_path = out_dir.join(format!("{video_id}.m4a"));
-    let args = [
-        "-y".to_string(),
-        "-i".to_string(),
-        src.display().to_string(),
-        "-vn".to_string(),
-        "-c:a".to_string(),
-        "aac".to_string(),
-        "-b:a".to_string(),
-        "192k".to_string(),
-        out_path.display().to_string(),
-    ];
-    let output = std::process::Command::new("ffmpeg")
-        .current_dir(out_dir)
-        .args(&args)
-        .output()
-        .context("ffmpeg audio")?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    // ffmpeg exits 0 even when it produces no frame; verify the file is real.
-    let ok = out_path.exists()
-        && out_path
-            .metadata()
-            .map(|m| m.len() > 0)
-            .unwrap_or(false);
-    if !ok {
-        eprintln!(
-            "audio bake produced no file for {video_id}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    Ok(if ok { Some(format!("{video_id}.m4a")) } else { None })
-}
-
 /// Ingest a single video file into the app.
 pub async fn ingest(state: &AppState, path: &Path, title: Option<&str>) -> Result<Option<u64>> {
     let fp = fingerprint(path)?;
@@ -510,7 +469,7 @@ pub async fn ingest(state: &AppState, path: &Path, title: Option<&str>) -> Resul
         hls(&src_owned, &hls_dir_id_owned, &codec_owned, &convert_owned)
     });
     let audio_future = tokio::task::spawn_blocking(move || {
-        bake_audio(&audio_src_owned, &audio_dir_id_owned, audio_video_id)
+        bake_audio_file(&audio_src_owned, &audio_dir_id_owned, audio_video_id)
     });
 
     let hls_ok = match hls_future.await {

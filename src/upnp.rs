@@ -315,16 +315,32 @@ pub async fn cast(client: &Client, speaker: &Speaker, uri: &str, volume: u16) ->
     Ok(())
 }
 
+/// Inside a container the auto-detected address is the bridge gateway /
+/// bridge IP of the container's network, which is not routable to the LAN —
+/// it silently guesses a wrong address. Require an explicit server_ip.
+fn is_in_container() -> bool {
+    std::path::Path::new("/.dockerenv").exists()
+}
+
 /// Resolve the LAN IP this server should be told to fetch audio from.
 /// Priority: configured `server_ip` (must parse) → auto-detect via the UDP
 /// connect trick. Never falls back to 127.0.0.1 for real LAN delivery —
 /// a bad configured IP or a failed auto-detect is an error, not a silent
 /// localhost fallback (use the Browse UI or set server_ip).
 pub fn resolve_server_ip(configured: &str) -> Result<Ipv4Addr> {
+    resolve_server_ip_impl(configured, is_in_container())
+}
+
+fn resolve_server_ip_impl(configured: &str, in_container: bool) -> Result<Ipv4Addr> {
     if !configured.is_empty() {
         return configured
             .parse::<Ipv4Addr>()
             .map_err(|e| anyhow::anyhow!("server_ip {configured:?} is not a valid IPv4 address: {e}"));
+    }
+    if in_container {
+        return Err(anyhow::anyhow!(
+            "cannot auto-detect a LAN IP inside a container; set upnp.server_ip in the config"
+        ));
     }
     let ip = local_ip().ok_or_else(|| {
         anyhow::anyhow!(
@@ -462,6 +478,26 @@ mod tests {
     fn resolve_server_ip_rejects_bad_configured_ip() {
         // No kind of fallback: bad configured IP must fail loudly.
         assert!(resolve_server_ip("not-an-ip").is_err());
+    }
+
+    #[test]
+    fn resolve_server_ip_rejects_auto_detection_in_container() {
+        // Inside a container the best-effort auto-detect resolves the
+        // bridge IP, which is not routable to the LAN. Fail loudly instead
+        // of silently guessing — the user must set upnp.server_ip explicitly.
+        let err = resolve_server_ip_impl("", true).unwrap_err();
+        assert!(err.to_string().contains("server_ip"));
+    }
+
+    #[test]
+    fn resolve_server_ip_rejects_unusable_auto_detected_ip() {
+        // In the sandbox (not a container) the auto-detect may fail or return
+        // something unusable — the result is always loudly an error or a
+        // usable address, never a silent wrong guess.
+        match resolve_server_ip_impl("", false) {
+            Ok(ip) => assert!(!ip.is_loopback() && !ip.is_unspecified()),
+            Err(e) => assert!(e.to_string().contains("server_ip")),
+        }
     }
 
     #[test]

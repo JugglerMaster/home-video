@@ -1,3 +1,4 @@
+pub mod audio_bake;
 pub mod auth;
 pub mod cleanup;
 pub mod config;

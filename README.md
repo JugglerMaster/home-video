@@ -168,8 +168,16 @@ Requires `POST /api/cast/:video_id/:speaker_id` to be admin-authenticated (the
 video + speaker ids are path parameters; the optional body is `{"volume": 0..100}`,
 default 50).
 
-Audio is pre-baked at ingest; videos imported before the casting feature landed
-have no `audio_path` in the DB and cannot be cast — re-ingest them to bake audio.
+Audio is pre-baked at ingest; re-bake it for a pre-cast-era video with
+
+```sh
+home-video bake-audio <videoId>
+```
+
+This reads the source file, regenerates `<data_dir>/audio/<videoId>.m4a`, and
+updates the `audio_path` in the DB (loudly reports failures; the row is left
+unchanged on failure).
+
 Also note: inside a container, the auto-detected LAN address is the Docker bridge
 IP (not routable to the LAN) — set `upnp.server_ip` explicitly so the speaker can
 reach `/audio/:id` by IP.
