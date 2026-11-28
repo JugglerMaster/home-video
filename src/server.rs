@@ -27,6 +27,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::auth;
+use crate::cleanup;
 use crate::config;
 use crate::config::Config;
 use crate::db::Db;
@@ -511,63 +512,25 @@ async fn delete_video(
     if !is_authenticated(&state, &req) {
         return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
     }
-    // Read the data dir from config (block-scope so the guard is dead before
-    // any fs/await work).
-    let data_dir = {
-        let cfg = state.config.lock().unwrap();
-        match &*cfg {
-            Some(c) => PathBuf::from(&c.data_dir),
+    // Read the config (block-scope so the guard is dead before any fs/await work).
+    let cfg = {
+        let guard = state.config.lock().unwrap();
+        match &*guard {
+            Some(c) => c.clone(),
             None => return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"})),
         }
     };
     let db_guard = state.db.lock().unwrap();
     match db_guard.as_ref() {
         Some(db) => {
-            // Fetch the source path before deleting the row so we can remove
-            // the file (prevents the scan from re-ingesting it).
-            let source_path = match db.get_video_by_id(id) {
-                Ok(Some(v)) => v.path,
-                Ok(None) => {
-                    return json_response(
-                        StatusCode::NOT_FOUND,
-                        json!({"error": "video not found"}),
-                    );
-                }
-                Err(e) => {
-                    return json_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({"error": e.to_string()}),
-                    );
-                }
-            };
-            // Remove the source file first — if it can't be deleted (e.g. a
-            // permissions problem), deleting the row now would make the scan
-            // re-ingest the file on the next cycle. Surface that loudly
-            // instead of silently half-deleting.
-            match std::fs::remove_file(&source_path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return json_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({"error": format!("could not remove source file {source_path:?}: {e}")}),
-                    );
-                }
-            }
-            match db.delete_video(id) {
-                Ok(n) => {
-                    // Best-effort artifact cleanup.
-                    let hls_dir = data_dir.join("hls").join(format!("{id}"));
-                    let _ = std::fs::remove_dir_all(&hls_dir);
-                    let thumb = data_dir.join("thumbnails").join(format!("{id}.jpg"));
-                    let _ = std::fs::remove_file(&thumb);
-                    let audio = data_dir.join("audio").join(format!("{id}.m4a"));
-                    let _ = std::fs::remove_file(&audio);
-                    json_response(
-                        StatusCode::OK,
-                        json!({"ok": true, "removed": n}),
-                    )
-                }
+            // Remove source file, delete the DB row, clean generated artifacts.
+            // Mirrors the `home-video delete` CLI verb (src/cleanup.rs).
+            match cleanup::delete_video_by_id(&cfg, db, id) {
+                Ok(_video) => json_response(StatusCode::OK, json!({"ok": true, "removed": 1})),
+                Err(cleanup::DeleteError::NotFound) => json_response(
+                    StatusCode::NOT_FOUND,
+                    json!({"error": "video not found"}),
+                ),
                 Err(e) => json_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     json!({"error": e.to_string()}),

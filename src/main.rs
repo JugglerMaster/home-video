@@ -1,4 +1,5 @@
 mod auth;
+mod cleanup;
 mod config;
 mod db;
 mod hls;
@@ -24,6 +25,12 @@ fn main() {
         Some("cast") => {
             let rt = tokio::runtime::Runtime::new().expect("create tokio runtime");
             if let Err(e) = rt.block_on(cast_speaker(&args)) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("delete") => {
+            if let Err(e) = delete_video_cli(&args) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
@@ -171,4 +178,48 @@ async fn cast_speaker(args: &[String]) -> anyhow::Result<()> {
         port = c.port,
     );
     Ok(())
+}
+
+/// `home-video delete <videoId>` — delete a video and everything generated for
+/// it (source file, DB row, HLS/thumbnail/audio artifacts). Mirrors the
+/// `DELETE /api/videos/:id` endpoint, but works from the CLI without a session.
+/// Output is the same cleanup the endpoint performs; failures (missing video,
+/// source file not removable) are reported as the exit code 1 with the reason.
+fn delete_video_cli(args: &[String]) -> anyhow::Result<()> {
+    // NOTE: usage is re-created per error to avoid panics on a cloned Error.
+    let id_str = args
+        .get(2)
+        .ok_or_else(|| anyhow::anyhow!("usage: home-video delete <videoId>"))?;
+    let video_id: u64 = id_str
+        .parse::<u64>()
+        .map_err(|_| anyhow::anyhow!("invalid video id {id_str:?}"))?;
+
+    let config_path = env::var("HOME_VIDEO_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("./config.json"));
+    let cfg = config::load(&config_path)?;
+    let c = match cfg {
+        Some(c) => c,
+        None => {
+            eprintln!(
+                "No config file at {:?}. Run the setup wizard first.",
+                config_path.display()
+            );
+            return Err(anyhow::anyhow!("no config file found"));
+        }
+    };
+
+    let db_path = PathBuf::from(&c.data_dir).join("home-video.db");
+    let db = db::Db::new(&db_path)?;
+
+    match cleanup::delete_video_by_id(&c, &db, video_id) {
+        Ok(video) => {
+            println!(
+                "Deleted video {video_id} ({title}): source file removed, DB row deleted, artifacts cleaned.",
+                title = video.title
+            );
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
