@@ -175,8 +175,13 @@ home-video bake-audio <videoId>
 ```
 
 This reads the source file, regenerates `<data_dir>/audio/<videoId>.m4a`, and
-updates the `audio_path` in the DB (loudly reports failures; the row is left
-unchanged on failure).
+updates the `audio_path` in the DB (loudly reports the actual `.m4a` size —
+AAC 192k streams ≈ 24 000 bytes/s — and leaves the row unchanged on failure).
+
+**Self-healing:** the audio endpoint and the cast flow both check whether the
+`.m4a` is present and non-empty, and if not, re-bake it from the source and
+persist the new `audio_path` — so a missing file never 404s silently. The
+fast path hits the disk directly when the file is already present.
 
 Also note: inside a container, the auto-detected LAN address is the Docker bridge
 IP (not routable to the LAN) — set `upnp.server_ip` explicitly so the speaker can

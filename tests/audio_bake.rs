@@ -98,8 +98,9 @@ async fn bake_audio_for_video_bakes_source_and_updates_db() {
 
     let outcome = bake_audio_for_video(&cfg, &db, id).expect("bake should succeed");
     assert_eq!(outcome.video_id, id);
-    assert_eq!(outcome.audio_path, format!("{id}.m4a"));
+    assert_eq!(outcome.relative_path, format!("{id}.m4a"));
     assert!(outcome.title.contains("bake-a"));
+    assert!(outcome.bytes > 0, "baked file must report a real size");
 
     // The file exists under data_dir/audio and is a real AAC file.
     let audio_abs = dir.join("data").join("audio").join(format!("{id}.m4a"));
@@ -125,7 +126,7 @@ async fn bake_audio_for_video_replaces_existing_audio_path() {
     db.update_paths(id, "", "", &format!("{id}.m4a")).unwrap();
 
     let outcome = bake_audio_for_video(&cfg, &db, id).expect("bake should succeed");
-    assert_eq!(outcome.audio_path, format!("{id}.m4a"));
+    assert_eq!(outcome.relative_path, format!("{id}.m4a"));
     let stored = db.get_video_by_id(id).unwrap().unwrap();
     assert_eq!(stored.audio_path, format!("{id}.m4a"));
 }
@@ -154,4 +155,46 @@ async fn bake_audio_for_video_reports_missing_source_but_keeps_row() {
     let err = bake_audio_for_video(&cfg, &db, id).unwrap_err();
     assert!(matches!(err, BakeFailure::MissingSource(_)));
     assert!(db.get_video_by_id(id).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn bake_audio_fast_path_keeps_existing_file() {
+    let dir = temp_dir();
+    let cfg = make_fs(&dir);
+    let (db, _) = make_db(&dir);
+    let video = sample_video(&dir, "fast-path");
+    let id = db.insert_video(&video).unwrap();
+
+    // Pre-bake a real file and record it in the row; the second call must hit
+    // the fast path (no re-bake) and report the existing file.
+    let audio_abs = dir.join("data").join("audio").join(format!("{id}.m4a"));
+    std::fs::create_dir_all(audio_abs.parent().unwrap()).unwrap();
+    std::fs::write(&audio_abs, b"real-aac-bytes").unwrap();
+    db.update_paths(id, "", "", &format!("{id}.m4a")).unwrap();
+
+    let outcome = bake_audio_for_video(&cfg, &db, id).expect("fast path should succeed");
+    assert_eq!(outcome.relative_path, format!("{id}.m4a"));
+    assert_eq!(outcome.bytes, std::fs::metadata(&audio_abs).unwrap().len());
+}
+
+#[tokio::test]
+async fn bake_audio_fast_path_reports_size_of_existing_file() {
+    let dir = temp_dir();
+    let cfg = make_fs(&dir);
+    let (db, _) = make_db(&dir);
+    let video = sample_video(&dir, "size-fast");
+    let id = db.insert_video(&video).unwrap();
+
+    // The file is missing but the row claims it — the bake path must re-bake
+    // and return the real size (self-healing).
+    std::fs::create_dir_all(dir.join("data").join("audio")).unwrap();
+    let stale_abs = dir.join("data").join("audio").join(format!("{id}.m4a"));
+    std::fs::write(&stale_abs, b"").unwrap(); // empty file — invalid
+    db.update_paths(id, "", "", &format!("{id}.m4a")).unwrap();
+
+    let outcome = bake_audio_for_video(&cfg, &db, id).expect("self-heal should bake");
+    assert_eq!(outcome.relative_path, format!("{id}.m4a"));
+    assert!(outcome.bytes > 0, "re-baked file must report a real size");
+    let stored = db.get_video_by_id(id).unwrap().unwrap();
+    assert_eq!(stored.audio_path, format!("{id}.m4a"));
 }

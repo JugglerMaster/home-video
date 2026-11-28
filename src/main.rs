@@ -220,10 +220,13 @@ fn bake_audio_cli(args: &[String]) -> anyhow::Result<()> {
     match audio_bake::bake_audio_for_video(&c, &db, video_id) {
         Ok(outcome) => {
             println!(
-                "Baked audio for video {video_id} ({title}) ({audio_path}).",
+                "Baked audio for video {video_id} ({title}) ({relative_path}) — {bytes} bytes, ~{secs} s of AAC 192k (est {estimate_mb} MB).",
                 video_id = outcome.video_id,
                 title = outcome.title,
-                audio_path = outcome.audio_path,
+                relative_path = outcome.relative_path,
+                bytes = outcome.bytes,
+                secs = outcome.bytes as f64 / 24_000.0,
+                estimate_mb = audio_bake::estimate_audio_bytes(outcome.bytes as f64 / 24_000.0) / 1_000_000,
             );
             Ok(())
         }

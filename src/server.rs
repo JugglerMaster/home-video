@@ -27,6 +27,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::auth;
+use crate::audio_bake;
 use crate::cleanup;
 use crate::config;
 use crate::config::Config;
@@ -1336,8 +1337,27 @@ async fn cast_to_speaker(
             }
         }
     };
-    if video.audio_path.is_empty() {
-        return json_response(StatusCode::NOT_FOUND, json!({"error": "no pre-baked audio for this video"}));
+    // Self-heal: bake the audio if it's missing on disk (pre-cast-era videos),
+    // so casting never dead-ends on a stale/missing .m4a.
+    let audio_dir = PathBuf::from(&state.config.lock().unwrap().as_ref().map(|c| c.data_dir.clone()).unwrap_or_default()).join("audio");
+    // Match the (rel, abs, bytes) tuple returned by the sync bake path.
+    let (rel, _abs, _bytes) = match audio_bake::ensure_audio_for_video(&PathBuf::from(&video.path), &audio_dir, video_id, &video.audio_path).await {
+        Ok(v) => v,
+        Err(e) => {
+            let status = match e {
+                audio_bake::BakeFailure::NotFound => StatusCode::NOT_FOUND,
+                audio_bake::BakeFailure::MissingSource(_) => StatusCode::NOT_FOUND,
+                audio_bake::BakeFailure::AlreadyInFlight(_) => StatusCode::CONFLICT,
+                audio_bake::BakeFailure::BakeFailed(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            return json_response(status, json!({"error": format!("audio bake failed: {}", e)}));
+        }
+    };
+    // Persist the audio_path (self-healing) so the next fast path hits the disk path.
+    {
+        let db_guard = state.db.lock().unwrap();
+        let db = db_guard.as_ref().unwrap();
+        db.update_paths(video_id, &video.hls_m3u8, &video.thumbnail_path, &rel).unwrap_or(());
     }
 
     // Resolve the speaker; require it to be online (Phase 5) before any
@@ -1398,26 +1418,26 @@ async fn audio_file(
         return plain(StatusCode::FORBIDDEN, "not authenticated");
     }
 
-    // Resolve the video and its pre-baked audio path.
-    let (data_dir, audio_path) = {
+    // Self-healing: the file is served only if present and non-empty. If it's
+    // missing (or a stale/empty path), re-bake it from the source and persist
+    // the audio_path — a missing .m4a never dies with a silent 404.
+    let (video, audio_dir) = {
+        let cfg_guard = state.config.lock().unwrap();
+        let c = match cfg_guard.as_ref() {
+            Some(c) => c,
+            None => return plain(StatusCode::FORBIDDEN, "not configured"),
+        };
+        let data_dir = c.data_dir.clone();
+        let audio_dir = PathBuf::from(&data_dir).join("audio");
         let db_guard = state.db.lock().unwrap();
         match db_guard.as_ref() {
             Some(db) => match db.get_video_by_id(id) {
-                Ok(Some(v)) if !v.audio_path.is_empty() => {
-                    let cfg = state.config.lock().unwrap();
-                    match cfg.as_ref() {
-                        Some(c) => (c.data_dir.clone(), v.audio_path.clone()),
-                        None => return plain(StatusCode::FORBIDDEN, "not configured"),
-                    }
-                }
+                Ok(Some(v)) => (v, audio_dir),
                 Ok(None) => {
                     return plain(StatusCode::NOT_FOUND, "no audio for this video")
                 }
                 Err(e) => {
                     return plain(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())
-                }
-                _ => {
-                    return plain(StatusCode::NOT_FOUND, "no audio for this video")
                 }
             }
             None => {
@@ -1425,10 +1445,38 @@ async fn audio_file(
             }
         }
     };
-    let full = PathBuf::from(&data_dir).join("audio").join(&audio_path);
-    match tokio::fs::read(&full).await {
+
+    let (rel, abs, _bytes) = match audio_bake::ensure_audio_for_video(
+        &PathBuf::from(&video.path),
+        &audio_dir,
+        id,
+        &video.audio_path,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let (status, reason) = match e {
+                audio_bake::BakeFailure::NotFound => (StatusCode::NOT_FOUND, "no audio for this video".to_string()),
+                audio_bake::BakeFailure::MissingSource(_) => (StatusCode::NOT_FOUND, "source file missing".to_string()),
+                audio_bake::BakeFailure::AlreadyInFlight(_) => (StatusCode::CONFLICT, "audio is being repaired".to_string()),
+                audio_bake::BakeFailure::BakeFailed(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
+            };
+            return plain(status, &reason);
+        }
+    };
+
+    // Persist the audio_path (self-healing) — the next request hits the fast path.
+    {
+        let db_guard = state.db.lock().unwrap();
+        if let Some(db) = db_guard.as_ref() {
+            let _ = db.update_paths(id, &video.hls_m3u8, &video.thumbnail_path, &rel);
+        }
+    }
+
+    match tokio::fs::read(&abs).await {
         Ok(bytes) => {
-            let ct = content_type_for(&audio_path);
+            let ct = content_type_for(&rel);
             Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, ct)
