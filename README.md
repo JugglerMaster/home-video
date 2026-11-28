@@ -160,9 +160,19 @@ the CLI mirrors it:
 home-video cast <videoId> <speakerId> [--volume N]
 ```
 
+In the web player, the overlay's **Cast to speaker** button toggles the cast panel
+under the player (select a speaker, set the volume, press Cast). The panel is
+admin-only (same gate as `POST /api/cast`).
+
 Requires `POST /api/cast/:video_id/:speaker_id` to be admin-authenticated (the
 video + speaker ids are path parameters; the optional body is `{"volume": 0..100}`,
 default 50).
+
+Audio is pre-baked at ingest; videos imported before the casting feature landed
+have no `audio_path` in the DB and cannot be cast — re-ingest them to bake audio.
+Also note: inside a container, the auto-detected LAN address is the Docker bridge
+IP (not routable to the LAN) — set `upnp.server_ip` explicitly so the speaker can
+reach `/audio/:id` by IP.
 
 ## Future work
 
