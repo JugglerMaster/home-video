@@ -56,8 +56,12 @@ pub fn url_query_param(url: &str, key: &str) -> Option<String> {
 async fn yt_dump_json(url: &str, playlist_items: Option<&str>) -> Result<Vec<serde_json::Value>> {
     let url = url.to_string();
     let playlist_items_owned = playlist_items.map(|s| s.to_string());
+    // --flat-playlist skips per-video format extraction — it keeps the
+    // playlist entries fast to fetch (and avoids the full-metadata dump
+    // for huge/radio playlist URLs, which can take a very long time).
     let out = spawn_blocking(move || -> anyhow::Result<std::process::Output> {
         let mut cmd = std::process::Command::new("yt-dlp");
+        cmd.arg("--flat-playlist");
         cmd.arg("--dump-json");
         if let Some(items) = playlist_items_owned {
             cmd.arg("--playlist-items").arg(items);
