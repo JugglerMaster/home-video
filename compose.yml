@@ -3,9 +3,10 @@ services:
     build: .
     container_name: home-video
     restart: unless-stopped
-    ports:
-      # Override with HOST_PORT=XXXX for local testing (8080 is the NAS default).
-      - "${HOST_PORT:-8080}:8080"
+    # Host networking: SSDP discovery (239.255.255.250:1900) needs to reach
+    # the LAN directly, which the default bridge network does not forward.
+    # The app binds 0.0.0.0:8080 directly on the host.
+    network_mode: host
     volumes:
       # Source videos — mounted read-only; the app never writes to watch dirs.
       - ./watch:/media/videos:ro
