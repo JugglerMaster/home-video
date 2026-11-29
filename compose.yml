@@ -10,7 +10,8 @@ services:
       # Source videos — mounted read-only; the app never writes to watch dirs.
       - ./watch:/media/videos:ro
       # Generated data: home-video.db, thumbnails/, hls/, youtube/.
-      - ./data:/data
+      # The host path lives on the NAS's big storage volume (1.5 TB free).
+      - /srv/dev-disk-by-uuid-4dcccb3a-e560-4c0f-8f7e-9aa204169738/storage/docker/home-video:/data
       # Config dir (a directory, not a file, to avoid Docker's single-file
       # volume pitfall). The app writes config.json here on first setup.
       - ./config:/config

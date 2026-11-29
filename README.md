@@ -114,14 +114,17 @@ ships the binary plus `ffmpeg`, `yt-dlp`, and `ca-certificates`.
 `compose.yml` mounts:
 
 - `./watch` (read-only) — the folder(s) containing your videos.
-- `./data` (read-write) — generated HLS, thumbnails, and the SQLite DB.
+- Generated data (read-write) — HLS, thumbnails, the SQLite DB, and the
+  YouTube download dir. On the NAS this lives on the big storage volume
+  under `/srv/dev-disk-by-uuid-4dcccb3a-e560-4c0f-8f7e-9aa204169738/storage/docker/home-video`
+  (change the mount line in `compose.yml` to point at your own volume).
 - `./config` (read-write) — `config.json` (the admin password hash).
 
 The container listens on port 8080 internally; `compose.yml` maps it to
 `${HOST_PORT:-8080}` on the host.
 
 ```sh
-# On the NASOMV host (or any host with the folders present):
+# On the NASOMV host:
 mkdir -p watch data config
 docker compose up -d
 ```
