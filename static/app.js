@@ -810,20 +810,31 @@ function saveSettings(payload, errorElId) {
 // ---------------------------------------------------------------------------
 
 function pollConversions() {
-    fetch("/api/conversions").then(function (r) {
-        if (!r.ok) return;
-        return r.json();
-    }).then(function (j) {
+    Promise.all([
+        fetch("/api/conversions").then(function (r) { return r.ok ? r.json() : { count: 0, items: [] }; }),
+        fetch("/api/unplayable").then(function (r) { return r.ok ? r.json() : { count: 0, items: [] }; }),
+    ]).then(function ([inflight, unplayable]) {
         const banner = document.getElementById("conversion-banner");
-        if (j.count === 0) {
+        const lines = [];
+        if (inflight.count > 0) {
+            const titles = inflight.items.slice(0, 5).map(function (i) { return esc(i.title); }).join(", ");
+            const extra = inflight.count > 5 ? " + " + (inflight.count - 5) + " more" : "";
+            lines.push("Converting " + inflight.count + " video(s): " + titles + extra);
+        }
+        if (unplayable.count > 0) {
+            const titles = unplayable.items.slice(0, 5).map(function (i) { return esc(i.title); }).join(", ");
+            const extra = unplayable.count > 5 ? " + " + (unplayable.count - 5) + " more" : "";
+            lines.push("Not playable (" + unplayable.count + "): " + titles + extra + " — re-run conversion");
+        }
+        if (lines.length === 0) {
             banner.style.display = "none";
         } else {
             banner.style.display = "block";
-            const titles = j.items.slice(0, 5).map(function (i) { return esc(i.title); }).join(", ");
-            const extra = j.count > 5 ? " + " + (j.count - 5) + " more" : "";
-            banner.textContent = "Converting " + j.count + " video(s): " + titles + extra;
+            banner.innerHTML = lines.map(function (l) { return "<span>" + l + "</span>"; }).join(" ");
         }
-    }).catch(function () {});
+    }).catch(function () {
+        document.getElementById("conversion-banner").style.display = "none";
+    });
 }
 
 // ---------------------------------------------------------------------------

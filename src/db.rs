@@ -425,6 +425,43 @@ impl Db {
         }
     }
 
+    /// Return videos whose HLS conversion is missing or failed — i.e. rows
+    /// with an empty `hls_m3u8`. These need re-conversion (or a re-ingest)
+    /// to become playable. Missing `audio_path`/thumbnail is NOT considered
+    /// unplayable; only the HLS is required to play.
+    pub fn get_unplayable_videos(&self) -> anyhow::Result<Vec<Video>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, fingerprint, path, title, description, tags, duration, resolution, codec, size, bitrate, created_at, updated_at, hls_m3u8, thumbnail_path, playback_position, favorite, audio_path FROM videos WHERE hls_m3u8 = '' ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Video {
+                id: row.get(0)?,
+                fingerprint: row.get(1)?,
+                path: row.get(2)?,
+                title: row.get(3)?,
+                description: row.get(4)?,
+                tags: row.get(5)?,
+                duration: row.get(6)?,
+                resolution: row.get(7)?,
+                codec: row.get(8)?,
+                size: row.get(9)?,
+                bitrate: row.get(10)?,
+                created_at: row.get(11)?,
+                updated_at: row.get(12)?,
+                hls_m3u8: row.get::<_, Option<String>>(13)?.unwrap_or_default(),
+                thumbnail_path: row.get::<_, Option<String>>(14)?.unwrap_or_default(),
+                playback_position: row.get(15)?,
+                favorite: row.get(16)?,
+                audio_path: row.get::<_, Option<String>>(17)?.unwrap_or_default(),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     /// Update the hls_m3u8 and thumbnail_path for a video.
     pub fn update_paths(&self, id: u64, hls_m3u8: &str, thumbnail_path: &str, audio_path: &str) -> anyhow::Result<()> {
         self.conn.execute(

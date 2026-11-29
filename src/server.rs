@@ -1265,6 +1265,43 @@ async fn list_conversions(State(state): State<AppState>, _req: Request<Body>) ->
     )
 }
 
+/// GET /api/unplayable → list of videos whose HLS conversion is missing or
+/// failed (empty `hls_m3u8`). Admin-visible so the user can see stuck
+/// conversions and what's blocking them. Empty list = all clear.
+async fn list_unplayable(State(state): State<AppState>, _req: Request<Body>) -> Response {
+    // Public read-only endpoint: surfacing stuck/unplayable videos next to
+    // the in-flight queue gives the user visibility into both.
+    let db_guard = state.db.lock().unwrap();
+    let items: Vec<serde_json::Value> = match &*db_guard {
+        Some(db) => match db.get_unplayable_videos() {
+            Ok(videos) => videos
+                .iter()
+                .map(|v| json!({
+                    "video_id": v.id,
+                    "title": v.title,
+                    "codec": v.codec,
+                    "duration": v.duration,
+                }))
+                .collect(),
+            Err(e) => return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": e.to_string()}),
+            ),
+        },
+        None => return json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": "not configured"}),
+        ),
+    };
+    json_response(
+        StatusCode::OK,
+        json!({
+            "count": items.len(),
+            "items": items,
+        }),
+    )
+}
+
 /// GET /api/speakers → discovered UPnP renderers (Sonos in particular).
 /// Public read-only endpoint (the speaker list is harmless to show).
 async fn list_speakers(State(state): State<AppState>, _req: Request<Body>) -> Response {
@@ -1544,6 +1581,7 @@ fn build_router(state: AppState) -> Router {
             get(settings_get).post(settings_post),
         )
         .route("/api/conversions", get(list_conversions))
+        .route("/api/unplayable", get(list_unplayable))
         .route("/api/speakers", get(list_speakers))
         .route(
             "/api/cast/:video_id/:speaker_id",
