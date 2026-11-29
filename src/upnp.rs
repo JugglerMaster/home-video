@@ -217,7 +217,9 @@ fn service_control_url(xml: &str, key: &str) -> Option<String> {
         let block = &xml[block_start..block_end + CLOSE.len()];
         let service_type = xml_field(block, "serviceType").unwrap_or_default();
         let service_name = xml_field(block, "serviceName").unwrap_or_default();
-        if service_type == key || service_name == key {
+        // Accept either a bare key ("AVTransport") or a URN containing the key
+        // ("urn:schemas-upnp-org:service:AVTransport:1").
+        if service_type.contains(key) || service_name.contains(key) {
             return xml_field(block, "controlURL");
         }
         pos = block_end + CLOSE.len();
