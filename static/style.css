@@ -608,3 +608,52 @@ footer {
 
 .cq-cancelled { background: #f1e4c3; color: #7a5d10; }
 .cq-cancel { background: #b4231b; color: #fff; border: 1px solid #8c1815; }
+
+/* Now-playing minimized bar (#26) */
+.now-playing-bar {
+    position: fixed;
+    bottom: 16px;
+    right: 16px;
+    z-index: 40;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: rgba(30, 30, 38, 0.95);
+    color: #f3f3f3;
+    padding: 8px 12px;
+    border-radius: 10px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+    max-width: 340px;
+    animation: now-playing-in 0.18s ease-out;
+}
+@keyframes now-playing-in {
+    from { transform: translateY(10px); opacity: 0; }
+    to { transform: translateY(0); opacity: 1; }
+}
+.now-playing-title {
+    font-size: 0.85rem;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 190px;
+}
+.now-playing-btn {
+    font-size: 0.75rem;
+    padding: 4px 8px;
+    background: #2c2c3a;
+    color: #f3f3f3;
+    border: 1px solid #44445a;
+    border-radius: 6px;
+    cursor: pointer;
+}
+.now-playing-back {
+    font-size: 0.75rem;
+    padding: 4px 8px;
+    background: #1d5fa3;
+    color: #fff;
+    border: none;
+    border-radius: 6px;
+    cursor: pointer;
+}
+.now-playing-back:hover { background: #2b78c8; }

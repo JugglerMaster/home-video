@@ -276,6 +276,14 @@
         </section>
     </main>
 
+    <!-- Minimized "Now playing" bar - appears while a video is playing so
+         the user can return to the player instead of losing it (#26). -->
+    <div id="now-playing-bar" class="now-playing-bar" style="display:none;">
+        <span class="now-playing-title" id="now-playing-title"></span>
+        <button id="now-playing-toggle" class="now-playing-btn" type="button" title="Pause/Play">Pause</button>
+        <button id="now-playing-back" class="now-playing-back" type="button" title="Back to the player">&#9654; Go to player</button>
+    </div>
+
     <footer>
         <span id="sync-status">Syncing&#8230;</span>
     </footer>

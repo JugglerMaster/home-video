@@ -130,6 +130,84 @@ function loadPlayer(playerEl, v, metaEl) {
     playerEl.load();
 }
 
+// ── Minimized "Now playing" bar (#26) ──
+// A floating control in the bottom-right corner so the user can return to a
+// playing (or paused) video instead of losing it by navigating away.
+let currentPlayingCtx = null;   // { kind: "video"|"playback", videoId }
+
+function setCurrentPlayingCtx(kind, videoId) {
+    currentPlayingCtx = videoId ? { kind, videoId } : null;
+    updateNowPlayingBar();
+}
+
+function getActivePlayer() {
+    if (!currentPlayingCtx) return null;
+    return currentPlayingCtx.kind === "video"
+        ? document.getElementById("video-player")
+        : document.getElementById("playback-player");
+}
+
+function getActiveVideoTitle() {
+    if (!currentPlayingCtx) return "";
+    const videoId = currentPlayingCtx.videoId;
+    if (currentPlayingCtx.kind === "video") {
+        const v = videos.find((x) => x.id === videoId);
+        return v ? v.title : "";
+    }
+    if (currentPlaylist && currentPlaylist.items) {
+        const item = currentPlaylist.items.find((x) => x.video_id === videoId);
+        return item ? item.title : "";
+    }
+    return "";
+}
+
+function updateNowPlayingBar() {
+    const bar = document.getElementById("now-playing-bar");
+    if (!bar) return;
+    if (!currentPlayingCtx) { bar.style.display = "none"; return; }
+    const player = getActivePlayer();
+    const title = getActiveVideoTitle();
+    const titleEl = document.getElementById("now-playing-title");
+    if (titleEl) titleEl.textContent = title || "(untitled)";
+    const playing = !!(player && !player.paused && !player.ended);
+    const btn = document.getElementById("now-playing-toggle");
+    if (btn) btn.textContent = playing ? "Pause" : "Play";
+    bar.style.display = "flex";
+}
+
+function backToPlayerFromBar() {
+    if (!currentPlayingCtx) return;
+    if (currentPlayingCtx.kind === "video") activate("video");
+    else activate("playback");
+    updateNowPlayingBar();
+}
+
+function wireNowPlayingBar(player, kind) {
+    if (player.__nowPlayingWired) return;
+    player.__nowPlayingWired = true;
+    player.addEventListener("play", () => {
+        // Re-read the id at event time so a re-load in the same view still
+        // returns the correct video.
+        if (currentPlayingCtx && currentPlayingCtx.kind === kind) {
+            setCurrentPlayingCtx(kind, currentPlayingCtx.videoId);
+        }
+        updateNowPlayingBar();
+    });
+    player.addEventListener("pause", () => updateNowPlayingBar());
+    player.addEventListener("ended", () => updateNowPlayingBar());
+    player.addEventListener("loadedmetadata", () => updateNowPlayingBar());
+}
+
+// wire buttons once
+document.getElementById("now-playing-back").addEventListener("click", backToPlayerFromBar);
+document.getElementById("now-playing-toggle").addEventListener("click", function () {
+    const player = getActivePlayer();
+    if (!player) return;
+    if (player.paused || player.ended) { player.play(); }
+    else { player.pause(); }
+    updateNowPlayingBar();
+});
+
 // Scale the player to fit its container while preserving aspect ratio.
 // In fill mode the wrap CSS handles sizing (object-fit cover), so this
 // is a no-op there.
@@ -609,6 +687,8 @@ function loadVideo(id) {
     });
     loadPlayer(player, v, meta);
     fitVideo(player);
+    wireNowPlayingBar(player, "video");
+    setCurrentPlayingCtx("video", v.id);
     updateDeleteButtons();
     updateCastSection();
     activate("video");
@@ -795,6 +875,8 @@ function playPlaybackItem(itemEl) {
     renderVideoMeta(meta, item);
     loadPlayer(player, item, meta);
     fitVideo(player);
+    wireNowPlayingBar(player, "playback");
+    setCurrentPlayingCtx("playback", item.video_id);
 }
 
 // Add/remove controls, shown from the playback view.
