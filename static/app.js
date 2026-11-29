@@ -894,10 +894,14 @@ function pollConversions() {
                 const deleteBtn = session.authenticated
                     ? "<button class='small-btn queue-delete' data-delete-failed='" + item.video_id + "' title='Delete the failed video'>Delete</button>"
                     : "<span class='queue-delete-hint'>(not signed in)</span>";
+                const retryBtn = session.authenticated
+                    ? "<button class='small-btn queue-retry' data-retry-failed='" + item.video_id + "' title='Re-run conversion for this video'>Retry</button>"
+                    : "";
                 parts.push(
                     "<div class='queue-failed-item'>" +
                         "<span class='queue-failed-title'>" + esc(item.title) + "</span>" +
                         "<span class='sub'>" + formatDuration(item.duration) + "</span>" +
+                        retryBtn +
                         deleteBtn +
                     "</div>"
                 );
@@ -909,6 +913,26 @@ function pollConversions() {
         } else {
             banner.style.display = "block";
             banner.innerHTML = parts.join("");
+            banner.querySelectorAll("[data-retry-failed]").forEach(function (btn) {
+                btn.addEventListener("click", function () {
+                    const id = parseInt(btn.dataset.retryFailed);
+                    btn.disabled = true;
+                    fetch("/api/videos/" + id + "/retry-conversion", { method: "POST" }).then(function (r) {
+                        return r.ok ? r.json() : { error: "HTTP " + r.status };
+                    }).then(function (d) {
+                        if (d && d.error) {
+                            alert("Retry failed: " + d.error);
+                            btn.disabled = false;
+                        } else {
+                            btn.textContent = "Converting...";
+                            setTimeout(pollConversions, 1500);
+                        }
+                    }).catch(function () {
+                        alert("Retry failed: Network error");
+                        btn.disabled = false;
+                    });
+                });
+            });
             banner.querySelectorAll("[data-delete-failed]").forEach(function (btn) {
                 btn.addEventListener("click", function () {
                     const id = parseInt(btn.dataset.deleteFailed);

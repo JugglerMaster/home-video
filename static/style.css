@@ -443,8 +443,39 @@ h3 { margin-top: 1.5rem; }
     color: var(--muted);
     font-style: italic;
 }
-.banner .queue-delete {
+.banner .queue-failed-item {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-bottom: 0.4rem;
+}
+.banner .queue-failed-item > .queue-failed-title {
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 60%;
+}
+.banner .queue-failed-item .sub {
+    font-style: italic;
+}
+.banner .queue-failed-item button {
     margin-left: auto;
+}
+.banner .queue-failed-item button + button {
+    margin-left: 0;
+}
+.banner .queue-retry {
+    background: var(--accent, #1e7e3a);
+    color: #fff;
+    border: none;
+    cursor: pointer;
+}
+.banner .queue-delete {
+    background: #c0392b;
+    color: #fff;
+    border: none;
+    cursor: pointer;
 }
 .banner .queue-delete-hint {
     font-size: 0.75rem;

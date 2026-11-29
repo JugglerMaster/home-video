@@ -548,6 +548,84 @@ async fn delete_video(
     }
 }
 
+/// POST /api/videos/:id/retry-conversion → re-run the HLS conversion for an
+/// existing video from its source file. Admin-only. Starts the conversion
+/// in the background — the video appears in the /api/conversions in-flight
+/// queue and disappears from /api/unplayable while it runs.
+/// Returns 202 Accepted immediately; the job runs in the background.
+async fn retry_conversion_post(
+    State(state): State<AppState>,
+    PathExtract(id): PathExtract<u64>,
+    req: Request<Body>,
+) -> Response {
+    if !is_authenticated(&state, &req) {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
+    }
+    let db_guard = state.db.lock().unwrap();
+    let title = match &*db_guard {
+        Some(db) => match db.get_video_by_id(id) {
+            Ok(Some(v)) => v.title.clone(),
+            Ok(None) => {
+                return json_response(StatusCode::NOT_FOUND, json!({"error": "video not found"}))
+            }
+            Err(e) => return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": e.to_string()}),
+            ),
+        },
+        None => {
+            return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}))
+        }
+    };
+
+    let already_inflight = {
+        let q = state.conversions.lock().unwrap();
+        q.iter().any(|c| c.video_id == id)
+    };
+    if already_inflight {
+        return json_response(
+            StatusCode::CONFLICT,
+            json!({"error": "video already converting"}),
+        );
+    }
+
+    // Push the in-flight entry so the banner shows "Converting 1" instead of
+    // "Failed" immediately after the retry click.
+    let entry = ConversionItem {
+        video_id: id,
+        title,
+        started_at: format!("{}.{:03}", std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+            std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_millis()),
+    };
+    {
+        let mut q = state.conversions.lock().unwrap();
+        q.retain(|c| c.video_id != id);
+        q.push(entry.clone());
+    }
+
+    let state_bg = state.clone();
+    tokio::spawn(async move {
+        let outcome = ingest::retry_conversion(&state_bg, id, None).await;
+        {
+            let mut q = state_bg.conversions.lock().unwrap();
+            q.retain(|c| c.video_id != id);
+        }
+        match outcome {
+            Ok(true) => eprintln!("retry-conversion: video {id} playable"),
+            Ok(false) => eprintln!("retry-conversion: video {id} not playable (keeping source)"),
+            Err(e) => eprintln!("retry-conversion failed for video {id}: {e}"),
+        }
+    });
+
+    json_response(StatusCode::ACCEPTED, json!({"ok": true, "video_id": id}))
+}
+
 /// POST /api/videos/:id/favorite → toggle favorite. Admin-only.
 async fn toggle_favorite(
     State(state): State<AppState>,
@@ -1623,6 +1701,10 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/api/videos/:id/favorite",
             post(toggle_favorite),
+        )
+        .route(
+            "/api/videos/:id/retry-conversion",
+            post(retry_conversion_post),
         )
         .route(
             "/api/videos/:id/position",

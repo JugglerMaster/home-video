@@ -569,6 +569,109 @@ pub async fn ingest(
     }))
 }
 
+/// Re-run the conversion (HLS + audio + thumbnail) for an existing video
+/// from its source path. Mirrors the ingest pipeline — it reuses the same
+/// thumbnail, hls and audio-bake helpers. Returns `Ok(true)` when the HLS
+/// step produced a playable playlist; `Ok(false)` when HLS failed (the DB
+/// row is left as unplayable and the source file is kept). Errors if the
+/// video is missing or the source file is unreadable.
+pub async fn retry_conversion(
+    state: &AppState,
+    video_id: u64,
+    on_progress: Option<std::sync::Arc<std::sync::Mutex<String>>>,
+) -> Result<bool> {
+    let (source_path, codec) = {
+        let db_guard = state.db.lock().unwrap();
+        match &*db_guard {
+            Some(db) => {
+                let v = db
+                    .get_video_by_id(video_id)?
+                    .ok_or_else(|| anyhow::anyhow!("video {video_id} not found"))?;
+                (v.path.clone(), v.codec.clone())
+            }
+            None => return Err(anyhow::anyhow!("no db in state")),
+        }
+    };
+    let source = PathBuf::from(&source_path);
+    if !source.exists() {
+        return Err(anyhow::anyhow!("source file missing: {source_path}"));
+    }
+    let (data_dir, convert) = {
+        let cfg = state.config.lock().unwrap();
+        match &*cfg {
+            Some(c) => (c.data_dir.clone(), ConvertSettings::from_config(c)),
+            None => return Err(anyhow::anyhow!("not configured")),
+        }
+    };
+    let data_dir = PathBuf::from(&data_dir);
+    let hls_dir = data_dir.join("hls").join(video_id.to_string());
+    let thumb_dir = data_dir.join("thumbnails");
+    let audio_dir = data_dir.join("audio");
+    fs::create_dir_all(&hls_dir)?;
+    fs::create_dir_all(&thumb_dir)?;
+    fs::create_dir_all(&audio_dir)?;
+
+    let thumb_path = thumb_dir.join(format!("{}.jpg", video_id));
+    let thumb_ok = thumbnail(&source, &thumb_path).is_ok();
+    if !thumb_ok {
+        eprintln!("retry_conversion video {video_id}: thumbnail failed");
+    }
+
+    let audio_src_owned = source.clone();
+    let audio_dir_owned = audio_dir.clone();
+    let audio_video_id = video_id;
+    let audio_future = tokio::task::spawn_blocking(move || {
+        bake_audio_file(&audio_src_owned, &audio_dir_owned, audio_video_id)
+    });
+
+    // Overwrite stale HLS artifacts before conversion (best-effort).
+    if let Ok(entries) = fs::read_dir(&hls_dir) {
+        for entry in entries.flatten() {
+            // Only remove marker/segment files — never leave a partial playlist.
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+
+    let convert_for_hls = convert.clone();
+    let codec_for_hls = codec.clone();
+    let hls_future = tokio::task::spawn_blocking(move || {
+        hls(&source, &hls_dir, &codec_for_hls, &convert_for_hls, on_progress)
+    });
+
+    let audio_path = match audio_future.await {
+        Ok(inner) => inner.unwrap_or(None),
+        Err(e) => {
+            eprintln!("retry_conversion video {video_id}: audio join error: {e}");
+            None
+        }
+    };
+    let hls_ok = match hls_future.await {
+        Ok(inner) => inner.is_ok(),
+        Err(e) => {
+            eprintln!("retry_conversion video {video_id}: hls join error: {e}");
+            false
+        }
+    };
+
+    if !hls_ok {
+        eprintln!(
+            "retry_conversion video {video_id}: HLS failed (codec={codec})"
+        );
+    }
+
+    let audio_rel = audio_path.unwrap_or_default();
+    {
+        let db_guard = state.db.lock().unwrap();
+        if let Some(db) = &*db_guard {
+            let m3u8 = if hls_ok { format!("{video_id}/playlist.m3u8") } else { String::new() };
+            let thumb = if thumb_ok { format!("{video_id}.jpg") } else { String::new() };
+            db.update_paths(video_id, &m3u8, &thumb, &audio_rel)?;
+        }
+    }
+
+    Ok(hls_ok)
+}
+
 /// Run a full scan of all watch dirs.
 pub async fn scan(state: &AppState) -> Result<usize> {
     // Lock only to read the watch dirs; the guard must be dead before the
