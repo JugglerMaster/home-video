@@ -310,12 +310,56 @@ pub fn thumbnail(src: &Path, out: &Path) -> Result<()> {
 /// configured quality (if `convert_all` is on). If `convert_all` is off and
 /// the source codec is not playback-supported, return an error so the video
 /// is flagged unplayable. Writes playlist.m3u8 + seg_*.ts into out_dir.
+/// Snapshot of the live conversion progress — the raw ffmpeg line and the
+/// computed percent (`Some` when the line carries a parseable `time=`
+/// duration and the source duration is known).
+#[derive(Clone, Debug, Default)]
+pub struct ProgressSnapshot {
+    pub text: String,
+    pub pct: Option<f64>,
+}
+
+/// Parse an ffmpeg `time=` token out of a progress line and compute a percent
+/// against `duration`. Returns `None` when the line or the token is unparseable.
+fn parse_hls_pct(line: &str, duration: f64) -> Option<f64> {
+    if duration <= 0.0 {
+        return None;
+    }
+    let idx = line.find("time=")?;
+    let rest = &line[idx + 5..];
+    let token: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == ':' || *c == '.')
+        .collect();
+    if token.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = token.split(':').collect();
+    let seconds = match parts.len() {
+        1 => token.parse::<f64>().ok()?,
+        2 => {
+            let m = parts[0].parse::<f64>().ok()?;
+            let s = parts[1].parse::<f64>().ok()?;
+            m * 60.0 + s
+        }
+        3 => {
+            let h = parts[0].parse::<f64>().ok()?;
+            let m = parts[1].parse::<f64>().ok()?;
+            let s = parts[2].parse::<f64>().ok()?;
+            h * 3600.0 + m * 60.0 + s
+        }
+        _ => return None,
+    };
+    Some((seconds / duration * 100.0).min(99.0))
+}
+
 pub fn hls(
     src: &Path,
     out_dir: &Path,
     codec: &str,
     settings: &ConvertSettings,
-    on_progress: Option<std::sync::Arc<std::sync::Mutex<String>>>,
+    duration: f64,
+    on_progress: Option<std::sync::Arc<std::sync::Mutex<ProgressSnapshot>>>,
 ) -> Result<()> {
     fs::create_dir_all(out_dir)?;
     let src_str = src.display().to_string();
@@ -369,10 +413,14 @@ pub fn hls(
         let reader = BufReader::new(stderr);
         for line in reader.lines() {
             let line = line.unwrap_or_default();
-            // Send the whole line to the sink — the caller renders it verbatim.
+            if line.trim().is_empty() {
+                continue;
+            }
             if let Some(sink) = progress_sink.as_ref() {
+                let pct = parse_hls_pct(&line, duration);
+                let text = line.trim().to_string();
                 let mut guard = sink.lock().unwrap();
-                *guard = line;
+                *guard = ProgressSnapshot { text, pct };
             }
         }
     });
@@ -398,7 +446,7 @@ pub async fn ingest(
     state: &AppState,
     path: &Path,
     title: Option<&str>,
-    on_progress: Option<std::sync::Arc<std::sync::Mutex<String>>>,
+    on_progress: Option<std::sync::Arc<std::sync::Mutex<ProgressSnapshot>>>,
 ) -> Result<Option<IngestOutcome>> {
     let fp = fingerprint(path)?;
 
@@ -511,6 +559,7 @@ pub async fn ingest(
             &hls_dir_id_owned,
             &codec_owned,
             &convert_owned,
+            probe.duration,
             on_progress,
         )
     });
@@ -578,7 +627,7 @@ pub async fn ingest(
 pub async fn retry_conversion(
     state: &AppState,
     video_id: u64,
-    on_progress: Option<std::sync::Arc<std::sync::Mutex<String>>>,
+    on_progress: Option<std::sync::Arc<std::sync::Mutex<ProgressSnapshot>>>,
 ) -> Result<bool> {
     let (source_path, codec) = {
         let db_guard = state.db.lock().unwrap();
@@ -596,6 +645,7 @@ pub async fn retry_conversion(
     if !source.exists() {
         return Err(anyhow::anyhow!("source file missing: {source_path}"));
     }
+    let probe = probe(&source)?;
     let (data_dir, convert) = {
         let cfg = state.config.lock().unwrap();
         match &*cfg {
@@ -635,7 +685,14 @@ pub async fn retry_conversion(
     let convert_for_hls = convert.clone();
     let codec_for_hls = codec.clone();
     let hls_future = tokio::task::spawn_blocking(move || {
-        hls(&source, &hls_dir, &codec_for_hls, &convert_for_hls, on_progress)
+        hls(
+            &source,
+            &hls_dir,
+            &codec_for_hls,
+            &convert_for_hls,
+            probe.duration,
+            on_progress,
+        )
     });
 
     let audio_path = match audio_future.await {
@@ -786,3 +843,38 @@ mod tests {
         assert!(!settings.convert_all);
     }
 }
+#[cfg(test)]
+mod parse_tests {
+    use super::parse_hls_pct;
+
+    #[test]
+    fn parses_time_with_hms_format() {
+        // 42.31s / 84.0s = 50.4%
+        let got = parse_hls_pct("frame=42 time=00:42.31 bitrate=100kbit/s", 84.0).unwrap();
+        assert!((got - 50.4).abs() < 0.1);
+    }
+
+    #[test]
+    fn parses_time_with_plain_seconds() {
+        let got = parse_hls_pct("frame=42 time=42.31 bitrate=100kbit/s", 84.0).unwrap();
+        assert!((got - 50.4).abs() < 0.1);
+    }
+
+    #[test]
+    fn returns_none_without_time_token() {
+        assert_eq!(parse_hls_pct("something else", 84.0), None);
+    }
+
+    #[test]
+    fn caps_percent_at_99() {
+        // At or beyond the end, we report the last percent honestly (100%
+        // is shown by the caller when conversion completes).
+        assert_eq!(parse_hls_pct("time=02:32.31", 84.0), Some(99.0));
+    }
+
+    #[test]
+    fn returns_none_for_zero_duration() {
+        assert_eq!(parse_hls_pct("time=42.31", 0.0), None);
+    }
+}
+

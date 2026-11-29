@@ -166,7 +166,7 @@ async fn hls_generates_playlist_and_segments() {
     let dir = temp_dir();
     let src = make_video(&dir, "src.mp4");
     let out_dir = dir.join("hls_out");
-    ingest::hls(&src, &out_dir, "h264", &default_convert(), None).expect("hls");
+    ingest::hls(&src, &out_dir, "h264", &default_convert(), 100.0, None).expect("hls");
     let playlist = out_dir.join("playlist.m3u8");
     assert!(playlist.exists(), "playlist.m3u8 missing");
     let m3u8 = std::fs::read_to_string(&playlist).unwrap();
@@ -189,7 +189,7 @@ async fn hls_reencodes_non_copy_codec() {
     let src = make_video(&dir, "src.mp4");
     let out_dir = dir.join("hls_reenc_out");
     // Force the re-encode branch by passing a non copy-stream codec.
-    ingest::hls(&src, &out_dir, "av1", &default_convert(), None).expect("hls reencode");
+    ingest::hls(&src, &out_dir, "av1", &default_convert(), 100.0, None).expect("hls reencode");
     let playlist = out_dir.join("playlist.m3u8");
     assert!(playlist.exists(), "playlist.m3u8 missing");
     let m3u8 = std::fs::read_to_string(&playlist).unwrap();
@@ -216,7 +216,7 @@ async fn hls_refuses_non_playback_when_conversion_off() {
         convert_all: false,
     };
     // av1 is not playback-supported and conversion is off → must fail.
-    let result = ingest::hls(&src, &out_dir, "av1", &off, None);
+    let result = ingest::hls(&src, &out_dir, "av1", &off, 100.0, None);
     assert!(result.is_err(), "expected hls to fail when conversion is off");
     assert!(
         !out_dir.join("playlist.m3u8").exists(),
@@ -239,7 +239,7 @@ async fn hls_copy_stream_ignores_convert_all_off() {
         convert_all: false,
     };
     // h264 is playback-supported → copy-stream even when conversion is off.
-    ingest::hls(&src, &out_dir, "h264", &off, None).expect("hls copy-stream with convert_all off");
+    ingest::hls(&src, &out_dir, "h264", &off, 100.0, None).expect("hls copy-stream with convert_all off");
     let playlist = out_dir.join("playlist.m3u8");
     assert!(playlist.exists(), "playlist.m3u8 missing");
 }

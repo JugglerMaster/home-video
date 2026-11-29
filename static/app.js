@@ -277,28 +277,65 @@ function renderConversionQueue(jobs) {
         return;
     }
     empty.style.display = "none";
+
+    // Downloading / converting / failed / done render differently.
     list.innerHTML = jobs.map(function (j) {
-        const status = j.status || "unknown";
-        const isFailed = status.toLowerCase().includes("failed");
-        const isDone = status.toLowerCase().includes("done");
-        const prog = j.progress_text
-            ? esc(j.progress_text)
-            : (isFailed ? esc(j.error || "failed") : "");
+        const status = (j.status || "unknown").toLowerCase();
+        const isDownloading = status === "downloading";
+        const isConverting = status === "converting";
+        const isFailed = status === "failed";
+        const isDone = status === "done";
+        const isInflight = isDownloading || isConverting;
+
+        const pct = (typeof j.progress_pct === "number") ? Math.round(j.progress_pct) : null;
+        const raw = j.progress_text ? esc(j.progress_text) : "";
+        const version = isFailed ? (esc(j.error || "failed")) : null;
+
+        const phase = isDownloading
+            ? "Downloading " + pct + "%"
+            : isConverting
+                ? "Converting " + pct + "%"
+                : isDone
+                    ? "Done"
+                    : isFailed
+                        ? "Failed"
+                        : status;
+        const phaseColor = isDone ? "done" : (isFailed ? "failed" : (isInflight ? "inflight" : "unknown"));
+
         const retryBtn = isFailed
-            ? " <button class='small-btn' data-retry-job='" + j.id + "'>Retry</button>"
+            ? (j.source_exists === false
+                ? " <span class='cq-retry-note'>missing source — cannot retry</span>"
+                : " <button class='small-btn' data-retry-video='" + j.video_id + "' data-retry-job='" + (j.id || "") + "'>Retry</button>")
             : "";
-        return "<li class='cq-item' data-job-id='" + j.id + "'>" +
-            "<span class='cq-title'>" + esc(j.title) + "</span>" +
-            "<span class='cq-status cq-" + (isDone ? "done" : (isFailed ? "failed" : "inflight")) + "'>" + esc(status) + "</span>" +
-            (prog ? "<div class='cq-progress'>" + prog + "</div>" : "") +
+
+        const bar = isInflight
+            ? "<div class='cq-bar'><div class='cq-bar-fill' style='width:" + (pct || 0) + "%'></div></div>"
+            : "";
+
+        return "<li class='cq-item' data-job-id='" + (j.id || j.video_id || "") + "'>" +
+            "<span class='cq-title'>" + esc(j.title || "(untitled)") + "</span>" +
+            "<span class='cq-status cq-" + phaseColor + "'>" + esc(phase) + "</span>" +
+            bar +
+            (raw ? "<div class='cq-progress'>" + raw + "</div>" : "") +
+            (isFailed && version ? "<div class='cq-error'>" + version + "</div>" : "") +
             retryBtn +
         "</li>";
     }).join("");
-    list.querySelectorAll("[data-retry-job]").forEach(function (btn) {
+
+    // Retry — in-memory job (via /api/queue/jobs/:id/retry) takes priority,
+    // otherwise fall back to the video-level retry endpoint.
+    list.querySelectorAll("[data-retry-video]").forEach(function (btn) {
         btn.addEventListener("click", function () {
-            const id = parseInt(btn.dataset.retryJob);
+            const jobId = btn.dataset.retryJob;
+            const vid = parseInt(btn.dataset.retryVideo, 10);
             btn.disabled = true;
-            fetch("/api/queue/jobs/" + id + "/retry", {
+            let url;
+            if (jobId) {
+                url = "/api/queue/jobs/" + jobId + "/retry";
+            } else {
+                url = "/api/videos/" + vid + "/retry-conversion";
+            }
+            fetch(url, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: "{}"
@@ -311,11 +348,16 @@ function renderConversionQueue(jobs) {
     });
 }
 
-// Auto-refresh the queue while it has active jobs — re-fetch every 4s while
-// at least one job is in-flight.
+// Auto-refresh the queue while it has active jobs — re-fetch every 4s only
+// while at least one job is actually downloading or converting.
 setInterval(function () {
     const active = document.querySelectorAll("#conversion-queue-list li");
-    if (active.length > 0) {
+    let live = false;
+    active.forEach(function (li) {
+        const sel = li.querySelector(".cq-status");
+        if (sel && (sel.classList.contains("cq-inflight"))) live = true;
+    });
+    if (live) {
         loadConversionQueue();
     }
 }, 4000);

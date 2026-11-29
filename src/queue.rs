@@ -48,6 +48,9 @@ pub struct Job {
     pub status: JobStatus,
     /// Latest raw progress line (e.g. from yt-dlp or ffmpeg).
     pub progress_text: Option<String>,
+    /// Percent of the current phase (download % during downloading, conversion %
+    /// during converting), when the source duration is known.
+    pub progress_pct: Option<f64>,
     /// Error detail, when status is Failed.
     pub error: Option<String>,
     pub created_at: String,

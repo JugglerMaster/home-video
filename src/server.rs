@@ -593,7 +593,7 @@ async fn retry_conversion_post(
     // "Failed" immediately after the retry click.
     let entry = ConversionItem {
         video_id: id,
-        title,
+        title: title.clone(),
         started_at: format!("{}.{:03}", std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -609,21 +609,115 @@ async fn retry_conversion_post(
         q.push(entry.clone());
     }
 
+    // Track the retry in the conversion queue so the queue page shows
+    // "converting" with live progress while it runs.
+    let job_id = {
+        let mut queue = state.queue.lock().unwrap();
+        let now = format!("{}.{:03}", std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+            std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_millis());
+        let job = queue::Job {
+            id: 0, // assigned by Store::add
+            title: title.clone(),
+            url: "".to_string(),
+            source_path: None,
+            video_id: Some(id),
+            status: queue::JobStatus::Converting,
+            progress_text: None,
+            progress_pct: None,
+            error: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        queue.add(job)
+    };
+
     let state_bg = state.clone();
     tokio::spawn(async move {
-        let outcome = ingest::retry_conversion(&state_bg, id, None).await;
+        let sink_src = Arc::new(Mutex::new(ingest::ProgressSnapshot::default()));
+        let sink_for_ingest = sink_src.clone();
+        let sink_poll = sink_src.clone();
+        let ingest_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ingest_done_bg = ingest_done.clone();
+        let state_poll = state_bg.clone();
+
+        let poll_task = tokio::spawn(async move {
+            while !ingest_done_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                let snap = { sink_poll.lock().unwrap().clone() };
+                if !snap.text.is_empty() {
+                    let mut queue = state_poll.queue.lock().unwrap();
+                    let _ = queue.update(job_id, |j| {
+                        j.progress_text = Some(snap.text.clone());
+                        if let Some(p) = snap.pct {
+                            j.progress_pct = Some(p);
+                        }
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+            }
+        });
+
+        let outcome = ingest::retry_conversion(&state_bg, id, Some(sink_for_ingest)).await;
+        ingest_done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = poll_task.await;
+
         {
             let mut q = state_bg.conversions.lock().unwrap();
             q.retain(|c| c.video_id != id);
         }
+
+        let mut queue = state_bg.queue.lock().unwrap();
         match outcome {
-            Ok(true) => eprintln!("retry-conversion: video {id} playable"),
-            Ok(false) => eprintln!("retry-conversion: video {id} not playable (keeping source)"),
-            Err(e) => eprintln!("retry-conversion failed for video {id}: {e}"),
+            Ok(true) => {
+                // Successfully converted — drop the source file and mark done.
+                let src_path = state_bg.db.lock().unwrap().as_ref()
+                    .and_then(|d| d.get_video_by_id(id).ok().flatten())
+                    .map(|v| v.path);
+                if let Some(src) = src_path {
+                    let src_path = std::path::PathBuf::from(src);
+                    if src_path.exists() {
+                        let _ = std::fs::remove_file(&src_path);
+                    }
+                }
+                let _ = queue.update(job_id, |j| {
+                    j.status = queue::JobStatus::Done;
+                    j.progress_pct = Some(100.0);
+                    j.progress_text = None;
+                    j.error = None;
+                });
+                eprintln!("retry-conversion: video {id} playable");
+            }
+            Ok(false) => {
+                let _ = queue.update(job_id, |j| {
+                    j.status = queue::JobStatus::Failed;
+                    j.progress_pct = None;
+                    j.error = Some("conversion failed (video kept in DB as unplayable)".to_string());
+                    j.progress_text = None;
+                });
+                eprintln!("retry-conversion: video {id} not playable (keeping source)");
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                let _ = queue.update(job_id, |j| {
+                    j.status = queue::JobStatus::Failed;
+                    j.progress_pct = None;
+                    j.error = Some(msg.clone());
+                    j.progress_text = None;
+                });
+                eprintln!("retry-conversion failed for video {id}: {e}");
+            }
         }
     });
 
-    json_response(StatusCode::ACCEPTED, json!({"ok": true, "video_id": id}))
+    json_response(
+        StatusCode::ACCEPTED,
+        json!({"ok": true, "video_id": id, "job_id": job_id}),
+    )
 }
 
 /// POST /api/videos/:id/favorite → toggle favorite. Admin-only.
@@ -792,28 +886,113 @@ struct ImportRequest {
 
 /// GET /api/queue/jobs → list the in-memory YouTube import job queue.
 /// Public (shows status/progress only — no secrets).
+/// GET /api/queue/jobs → the Conversion Queue view.
+///
+/// Returns every video whose source path sits under the configured
+/// `youtube_download_dir`, merged with any live in-memory job state:
+///   - downloading / converting / done / failed status
+///   - % progress for the current phase (download % or conversion %)
+///   - retry button on failures
+///   - source_exists flag (retry requires the source file)
+///
+/// This is the queue's source of truth; the browser never needs the raw job.
 async fn list_import_jobs(
     State(state): State<AppState>,
 ) -> Response {
-    let queue = state.queue.lock().unwrap();
-    let jobs: Vec<serde_json::Value> = queue
-        .list()
-        .iter()
-        .map(|j| {
-            serde_json::json!({
-                "id": j.id,
-                "title": j.title,
-                "url": j.url,
-                "status": j.status.label(),
-                "progress_text": j.progress_text,
-                "error": j.error,
-                "video_id": j.video_id,
-                "created_at": j.created_at,
-                "updated_at": j.updated_at,
-            })
-        })
-        .collect();
-    json_response(StatusCode::OK, json!({"jobs": jobs}))
+    let youtube_dir = {
+        let cfg = state.config.lock().unwrap();
+        match &*cfg {
+            Some(c) => c.youtube_download_dir.clone(),
+            None => return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "not configured"})),
+        }
+    };
+
+    // All in-memory jobs (live or finished) — recent-first.
+    let live_jobs: Vec<queue::Job> = state.queue.lock().unwrap().list();
+
+    // All DB videos whose source lives under the youtube download dir.
+    let db_videos = {
+        let db_guard = state.db.lock().unwrap();
+        match &*db_guard {
+            Some(db) => db.get_videos_sorted("created", "desc").unwrap_or_default(),
+            None => Vec::new(),
+        }
+    };
+
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    let mut live_matched: std::collections::HashSet<u64> = std::collections::HashSet::new();
+
+    // 1. DB-derived entries — every /youtube-sourced video.
+    for v in db_videos.iter() {
+        let path = std::path::PathBuf::from(&v.path);
+        if !path.starts_with(std::path::Path::new(&youtube_dir)) {
+            continue;
+        }
+        let source_exists = path.exists();
+        let playable = !v.hls_m3u8.is_empty();
+
+        // Match a live job by source path (more reliable than fingerprint).
+        let job = live_jobs.iter().find(|j| {
+            j.source_path.as_ref().map(|p| p.as_path() == path.as_path()).unwrap_or(false)
+        });
+
+        let (status, pct, progress_text, error) = if let Some(j) = job {
+            live_matched.insert(j.id);
+            (j.status.label().to_string(), j.progress_pct, j.progress_text.clone(), j.error.clone())
+        } else if !playable && source_exists {
+            ("failed".to_string(), None, None, Some("conversion failed".to_string()))
+        } else {
+            // Converted (source deleted, playable).
+            ("done".to_string(), Some(100.0), None, None)
+        };
+
+        entries.push(json!({
+            "id": job.map(|j| j.id),
+            "video_id": v.id,
+            "title": v.title,
+            "url": "",
+            "source_path": v.path,
+            "source_exists": source_exists,
+            "playable": playable,
+            "status": status,
+            "progress_text": progress_text,
+            "progress_pct": pct,
+            "error": error,
+            "created_at": v.created_at,
+            "updated_at": v.updated_at,
+        }));
+    }
+
+    // 2. Live jobs with no DB match (still downloading or just started) —
+    //    include them under their own title.
+    for j in live_jobs.iter() {
+        if live_matched.contains(&j.id) {
+            continue;
+        }
+        let source_exists = j.source_path.as_ref().map(|p| p.exists()).unwrap_or(false);
+        let (status, pct) = if j.status == queue::JobStatus::Done {
+            ("done".to_string(), Some(100.0))
+        } else {
+            (j.status.label().to_string(), j.progress_pct)
+        };
+        entries.push(json!({
+            "id": j.id,
+            "video_id": j.video_id,
+            "title": j.title,
+            "url": j.url,
+            "source_path": j.source_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            "source_exists": source_exists,
+            "playable": false,
+            "status": status,
+            "progress_text": j.progress_text,
+            "progress_pct": pct,
+            "error": j.error,
+            "created_at": j.created_at,
+            "updated_at": j.updated_at,
+        }));
+    }
+
+    json_response(StatusCode::OK, json!({"jobs": entries}))
 }
 
 /// POST /api/queue/jobs/:id/retry → retry a failed import job. Admin-only.

@@ -89,6 +89,16 @@ async fn yt_dump_json(url: &str, playlist_items: Option<&str>) -> Result<Vec<ser
     Ok(entries)
 }
 
+/// Parse the download percent from an yt-dlp line like
+/// "[download] 45.2% of ~123.0MiB at ~1.23MiB/s". Returns None if the line
+/// doesn't carry a percent.
+fn parse_download_pct(line: &str) -> Option<f64> {
+    let idx = line.find("% of")?;
+    let before = &line[..idx];
+    let tok = before.trim().rsplit(' ').next()?;
+    tok.parse::<f64>().ok()
+}
+
 /// Download a single video to `dir`, using the video id as the filename base
 /// (`{dir}/{id}.{ext}`). Streams the yt-dlp progress lines — each line is fed
 /// into the shared queue store (progress_text on the job with `job_id`).
@@ -154,10 +164,16 @@ async fn yt_download_file(
     let out = out?;
 
     // Drain the progress channel — every line is fed into the job's
-    // progress_text.
+    // progress_text, and the download percent is parsed from it.
     while let Ok(line) = rx.try_recv() {
+        let pct = parse_download_pct(&line);
         let mut queue = queue_store.lock().unwrap();
-        let _ = queue.update(job_id, |j| j.progress_text = Some(line));
+        let _ = queue.update(job_id, |j| {
+            j.progress_text = Some(line.clone());
+            if let Some(p) = pct {
+                j.progress_pct = Some(p);
+            }
+        });
     }
 
     if !out.status.success() {
@@ -298,6 +314,7 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
                 video_id: None,
                 status: JobStatus::Downloading,
                 progress_text: None,
+                progress_pct: None,
                 error: None,
                 created_at: now.clone(),
                 updated_at: now.clone(),
@@ -344,6 +361,7 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
                     let mut queue = state_bg.queue.lock().unwrap();
                     let _ = queue.update(job_id, |j| {
                         j.status = JobStatus::Failed;
+                        j.progress_pct = None;
                         j.error = Some(msg);
                         j.progress_text = None;
                     });
@@ -357,6 +375,8 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
                 let _ = queue.update(job_id, |j| {
                     j.source_path = Some(source_path.clone());
                     j.status = JobStatus::Converting;
+                    j.progress_pct = None;
+                    j.progress_text = None;
                 });
             }
 
@@ -365,7 +385,7 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
             let state_for_ingest = state_bg.clone();
             let source_path_for_ingest = source_path.clone();
             let title_for_ingest = entry.title.clone();
-            let sink_src = Arc::new(Mutex::new(String::new()));
+            let sink_src = Arc::new(Mutex::new(crate::ingest::ProgressSnapshot::default()));
             let sink_for_ingest = sink_src.clone();
             let ingest_done = Arc::new(AtomicBool::new(false));
             let ingest_done_bg = ingest_done.clone();
@@ -373,11 +393,14 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
             let state_poll = state_bg.clone();
             let poll_task = tokio::spawn(async move {
                 while !ingest_done_bg.load(Ordering::Relaxed) {
-                    let line = { sink_poll.lock().unwrap().clone() };
-                    if !line.is_empty() {
+                    let snap = { sink_poll.lock().unwrap().clone() };
+                    if !snap.text.is_empty() {
                         let mut queue = state_poll.queue.lock().unwrap();
                         let _ = queue.update(job_id, |j| {
-                            j.progress_text = Some(line.clone());
+                            j.progress_text = Some(snap.text.clone());
+                            if let Some(p) = snap.pct {
+                                j.progress_pct = Some(p);
+                            }
                         });
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
@@ -393,8 +416,8 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
             ingest_done.store(true, Ordering::Relaxed);
             let _ = poll_task.await;
 
-            // Update the job with the latest line from the conversion.
-            let line = {
+            // Update the job with the latest snapshot from the conversion.
+            let snap = {
                 let sink = sink_src.lock().unwrap();
                 sink.clone()
             };
@@ -408,7 +431,8 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
                         let _ = queue.update(job_id, |j| {
                             j.video_id = Some(outcome.video_id);
                             j.status = JobStatus::Done;
-                            j.progress_text = if line.is_empty() { None } else { Some(line) };
+                            j.progress_pct = Some(100.0);
+                            j.progress_text = if snap.text.is_empty() { None } else { Some(snap.text.clone()) };
                         });
                     } else {
                         // HLS failed — keep the source for retry, mark Failed.
@@ -416,8 +440,9 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
                         let mut queue = state_bg.queue.lock().unwrap();
                         let _ = queue.update(job_id, |j| {
                             j.status = JobStatus::Failed;
+                            j.progress_pct = None;
                             j.error = Some("conversion failed (video kept in DB as unplayable)".to_string());
-                            j.progress_text = if line.is_empty() { None } else { Some(line) };
+                            j.progress_text = if snap.text.is_empty() { None } else { Some(snap.text.clone()) };
                         });
                     }
                 }
@@ -427,6 +452,7 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
                     let mut queue = state_bg.queue.lock().unwrap();
                     let _ = queue.update(job_id, |j| {
                         j.status = JobStatus::Done;
+                        j.progress_pct = Some(100.0);
                         j.progress_text = None;
                     });
                 }
@@ -437,7 +463,7 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
                     let _ = queue.update(job_id, |j| {
                         j.status = JobStatus::Failed;
                         j.error = Some(msg);
-                        j.progress_text = if line.is_empty() { None } else { Some(line) };
+                        j.progress_text = if snap.text.is_empty() { None } else { Some(snap.text.clone()) };
                     });
                 }
             }
@@ -532,11 +558,12 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
         let _ = queue.update(job_id, |j| {
             j.source_path = Some(source_path.clone());
             j.status = JobStatus::Converting;
+            j.progress_pct = None;
             j.progress_text = None;
             j.error = None;
         });
     }
-    let sink_src = Arc::new(Mutex::new(String::new()));
+    let sink_src = Arc::new(Mutex::new(crate::ingest::ProgressSnapshot::default()));
     let title = job.title.clone();
     let state_for_ingest = state.clone();
     let source_path_for_ingest = source_path.clone();
@@ -547,11 +574,14 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
     let state_poll = state.clone();
     let poll_task = tokio::spawn(async move {
         while !ingest_done_bg.load(Ordering::Relaxed) {
-            let line = { sink_poll.lock().unwrap().clone() };
-            if !line.is_empty() {
+            let snap = { sink_poll.lock().unwrap().clone() };
+            if !snap.text.is_empty() {
                 let mut queue = state_poll.queue.lock().unwrap();
                 let _ = queue.update(job_id, |j| {
-                    j.progress_text = Some(line.clone());
+                    j.progress_text = Some(snap.text.clone());
+                    if let Some(p) = snap.pct {
+                        j.progress_pct = Some(p);
+                    }
                 });
             }
             tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
@@ -568,7 +598,7 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
     ingest_done.store(true, Ordering::Relaxed);
     let _ = poll_task.await;
 
-    let line = {
+    let snap = {
         let sink = sink_src.lock().unwrap();
         sink.clone()
     };
@@ -580,16 +610,18 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
                 let _ = queue.update(job_id, |j| {
                     j.video_id = Some(outcome.video_id);
                     j.status = JobStatus::Done;
+                    j.progress_pct = Some(100.0);
                     j.error = None;
-                    j.progress_text = if line.is_empty() { None } else { Some(line) };
+                    j.progress_text = if snap.text.is_empty() { None } else { Some(snap.text.clone()) };
                 });
             } else {
                 // HLS failed — keep the source, mark Failed.
                 let mut queue = state.queue.lock().unwrap();
                 let _ = queue.update(job_id, |j| {
                     j.status = JobStatus::Failed;
+                    j.progress_pct = None;
                     j.error = Some("conversion failed (video kept in DB as unplayable)".to_string());
-                    j.progress_text = if line.is_empty() { None } else { Some(line) };
+                    j.progress_text = if snap.text.is_empty() { None } else { Some(snap.text.clone()) };
                 });
             }
         }
@@ -598,6 +630,7 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
             let mut queue = state.queue.lock().unwrap();
             let _ = queue.update(job_id, |j| {
                 j.status = JobStatus::Done;
+                j.progress_pct = Some(100.0);
                 j.error = None;
                 j.progress_text = None;
             });
@@ -608,11 +641,32 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
             let _ = queue.update(job_id, |j| {
                 j.status = JobStatus::Failed;
                 j.error = Some(msg.clone());
-                j.progress_text = if line.is_empty() { None } else { Some(line) };
+                j.progress_text = if snap.text.is_empty() { None } else { Some(snap.text.clone()) };
             });
             return Err(anyhow::anyhow!("{}", msg));
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod parse_download_tests {
+    use super::parse_download_pct;
+
+    #[test]
+    fn parses_standard_yt_dlp_line() {
+        assert_eq!(parse_download_pct("[download] 45.2% of ~123.0MiB at ~1.23MiB/s"), Some(45.2));
+    }
+
+    #[test]
+    fn ignores_lines_without_percent() {
+        assert_eq!(parse_download_pct("[download] hi"), None);
+        assert_eq!(parse_download_pct(""), None);
+    }
+
+    #[test]
+    fn returns_none_on_garbage() {
+        assert_eq!(parse_download_pct("anything without percent"), None);
+    }
 }

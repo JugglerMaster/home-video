@@ -177,6 +177,29 @@ h3 { margin-top: 1.5rem; }
     text-overflow: ellipsis;
     max-width: 100%;
 }
+.cq-bar {
+    height: 6px;
+    background: rgba(0,0,0,0.12);
+    border-radius: 4px;
+    overflow: hidden;
+    width: 100%;
+}
+.cq-bar-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #2f7bd9, #4aa3ff);
+    border-radius: 4px;
+    transition: width 0.5s ease;
+}
+.cq-error {
+    font-size: 0.75rem;
+    color: var(--text-secondary, #c0554f);
+}
+.cq-retry-note {
+    font-size: 0.72rem;
+    color: var(--muted);
+    font-style: italic;
+}
+.cq-unknown { background: #f0e6e0; color: #8a6b4d; }
 #tab-queue .placeholder { margin-top: 0.5rem; }
 .card-checkbox-label {
     display: inline-block;
