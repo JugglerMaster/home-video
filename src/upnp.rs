@@ -245,8 +245,7 @@ fn resolve_control_url(location: &str, relative: &str) -> String {
     // Strip "http://host/..." from the location to get the host.
     let host = location
         .split("/")
-        .skip(2) // skip ["http:", ""]
-        .next() // host
+        .nth(2) // host (skip ["http:", ""])
         .map(|h| {
             // Host may include port; keep as-is.
             format!("http://{h}")

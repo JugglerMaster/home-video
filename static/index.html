@@ -110,6 +110,11 @@
                 <button id="queue-btn" class="small-btn" type="button" title="Add to queue">Queue</button>
                 <button id="delete-video-btn" class="delete-btn" type="button" style="display:none;">Delete video</button>
                 <p class="error" id="video-delete-error"></p>
+                <label class="auto-play-row">
+                    <input id="auto-play-toggle" type="checkbox"> Auto-play next
+                </label>
+                <button id="video-next-btn" type="button">Next</button>
+                <p class="muted" id="video-next-hint" style="display:none;"></p>
             </div>
 
             <!-- UPnP/Sonos casting (Phase 2). Admin-only, shown in the video view.
@@ -151,6 +156,7 @@
                     <button id="playback-fullscreen-btn" class="back-btn" type="button" data-fullscreen="playback-wrap">Fullscreen</button>
                     <button id="playback-cast-toggle" class="back-btn" type="button" title="Show cast panel" aria-pressed="false" aria-label="Toggle cast panel">Cast</button>
                     <button id="manage-playlist" class="back-btn" type="button">Manage playlist</button>
+                    <button id="playback-next-btn" class="back-btn" type="button">Next</button>
                 </div>
                 <div class="playback-list" id="playback-list"></div>
             </div>

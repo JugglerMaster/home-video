@@ -1,3 +1,4 @@
+mod auto_play;
 mod audio_bake;
 mod auth;
 mod cancel;

@@ -657,3 +657,22 @@ footer {
     cursor: pointer;
 }
 .now-playing-back:hover { background: #2b78c8; }
+
+/* #25 auto-play */
+.auto-play-row {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    margin: 0.5rem 0;
+    font-size: 0.9rem;
+    opacity: 0.9;
+}
+.auto-play-row input {
+    width: 18px;
+    height: 18px;
+}
+#video-next-hint {
+    display: block;
+    margin-top: 0.3rem;
+    opacity: 0.75;
+}

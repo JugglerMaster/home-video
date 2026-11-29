@@ -275,6 +275,15 @@ impl Db {
         Ok(out)
     }
 
+    /// Return the playlist id a video belongs to (if any).
+    pub fn get_playlist_id_for_video(&self, video_id: u64) -> Option<u64> {
+        let mut stmt = self.conn.prepare(
+            "SELECT playlist_id FROM playlist_items WHERE video_id = ?1 LIMIT 1",
+        ).ok()?;
+        let mut rows = stmt.query_map(params![video_id], |row| row.get::<_, u64>(0)).ok()?;
+        rows.next().and_then(|r| r.ok())
+    }
+
     /// Update a video's title, description, and tags (and `updated_at`).
     pub fn update_video(&self, id: u64, title: &str, description: &str, tags: &str) -> anyhow::Result<()> {
         let mut stmt = self.conn.prepare(

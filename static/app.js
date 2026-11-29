@@ -130,6 +130,106 @@ function loadPlayer(playerEl, v, metaEl) {
     playerEl.load();
 }
 
+// ── Auto-play (#25) ──
+// Tag-similarity suggestion via the server's /api/videos/:id/next endpoint.
+// Loop prevention: an in-memory session set of recently-played ids (never
+// re-suggested). The toggle persists to localStorage as a user preference.
+let autoPlayEnabled = false;
+try { autoPlayEnabled = localStorage.getItem("auto-play-enabled") === "1"; } catch (e) {}
+const recentlyPlayed = new Set();
+
+function loadAutoPlayToggle() {
+    const t = document.getElementById("auto-play-toggle");
+    if (t) t.checked = autoPlayEnabled;
+}
+
+function setAutoPlayEnabled(v) {
+    autoPlayEnabled = !!v;
+    try { localStorage.setItem("auto-play-enabled", v ? "1" : "0"); } catch (e) {}
+    const t = document.getElementById("auto-play-toggle");
+    if (t) t.checked = !!v;
+}
+
+function markRecentlyPlayed(id) {
+    recentlyPlayed.add(id);
+    // Cap the set — forget the oldest entries.
+    while (recentlyPlayed.size > 10) {
+        const first = recentlyPlayed.values().next().value;
+        recentlyPlayed.delete(first);
+    }
+}
+
+function suggestNextFor(id) {
+    return fetchJson("/api/videos/" + id + "/next")
+        .then(function (j) { return (j && typeof j.video_id === "number") ? j.video_id : null; })
+        .catch(function () { return null; });
+}
+
+function showVideoNextHint(msg) {
+    const hint = document.getElementById("video-next-hint");
+    if (!hint) return;
+    hint.textContent = msg;
+    hint.style.display = "block";
+}
+
+function hideVideoNextHint() {
+    const hint = document.getElementById("video-next-hint");
+    if (hint) { hint.textContent = ""; hint.style.display = "none"; }
+}
+
+// Video view: suggest the next video and play it if one qualifies.
+function videoViewSuggestion(id) {
+    markRecentlyPlayed(id);
+    suggestNextFor(id).then(function (nid) {
+        if (!nid || recentlyPlayed.has(nid)) {
+            showVideoNextHint("No suggestion — nothing tag-similar.");
+            return;
+        }
+        hideVideoNextHint();
+        loadVideo(nid);
+    });
+}
+
+// Playback view: advance to the next item positionally (playlist order),
+// with a tag-similarity fallback at the end of the playlist.
+function advancePlayback() {
+    const listEl = document.getElementById("playback-list");
+    const items = listEl ? listEl.querySelectorAll(".playback-item") : [];
+    let idx = -1;
+    items.forEach(function (el, i) {
+        if (el.classList.contains("active")) idx = i;
+    });
+    if (idx >= 0 && idx + 1 < items.length) {
+        markRecentlyPlayed(parseInt(items[idx].dataset.id, 10));
+        playPlaybackItem(items[idx + 1]);
+        return;
+    }
+    // End of playlist: fall back to a tag-similar video (like the video view).
+    const currentId = currentPlayingCtx && currentPlayingCtx.kind === "playback"
+        ? currentPlayingCtx.videoId : null;
+    if (!currentId) return;
+    markRecentlyPlayed(currentId);
+    suggestNextFor(currentId).then(function (nid) {
+        if (!nid || recentlyPlayed.has(nid)) return;
+        activate("video");
+        loadVideo(nid);
+    });
+}
+
+// wire buttons once
+document.getElementById("auto-play-toggle").addEventListener("change", function () {
+    setAutoPlayEnabled(this.checked);
+});
+document.getElementById("video-next-btn").addEventListener("click", function () {
+    if (!currentVideo) return;
+    hideVideoNextHint();
+    videoViewSuggestion(currentVideo.id);
+});
+document.getElementById("playback-next-btn").addEventListener("click", function () {
+    if (!currentPlaylist) return;
+    advancePlayback();
+});
+
 // ── Minimized "Now playing" bar (#26) ──
 // A floating control in the bottom-right corner so the user can return to a
 // playing (or paused) video instead of losing it by navigating away.
@@ -689,8 +789,16 @@ function loadVideo(id) {
     fitVideo(player);
     wireNowPlayingBar(player, "video");
     setCurrentPlayingCtx("video", v.id);
+    if (!player.__autoPlayWired) {
+        player.__autoPlayWired = true;
+        player.addEventListener("ended", function () {
+            if (!autoPlayEnabled) return;
+            videoViewSuggestion(v.id);
+        });
+    }
     updateDeleteButtons();
     updateCastSection();
+    loadAutoPlayToggle();
     activate("video");
 }
 
@@ -938,6 +1046,13 @@ function playPlaybackItem(itemEl) {
     fitVideo(player);
     wireNowPlayingBar(player, "playback");
     setCurrentPlayingCtx("playback", item.video_id);
+    if (!player.__autoPlayWired) {
+        player.__autoPlayWired = true;
+        player.addEventListener("ended", function () {
+            if (!autoPlayEnabled) return;
+            advancePlayback();
+        });
+    }
 }
 
 // Add/remove controls, shown from the playback view.
@@ -1248,6 +1363,7 @@ function restoreTab() {
 }
 
 function init() {
+    loadAutoPlayToggle();
     restoreTab();
     // Fetch the session so admin-only controls can be shown/hidden.
     fetchJson("/api/session").then(function (j) {

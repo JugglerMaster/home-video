@@ -107,9 +107,7 @@ If the user wants richer "style" signals later, the right place is a new
 
 - **Auto-play toggle** in the player controls / video meta panel: a
   checkbox or a small button "Auto-play" — persisted in `localStorage`
-  (per-browser, not global). Disabled by default? Enabled? **Default:
-  enabled**, because the user's stated goal is auto-play; the toggle stays
-  available. (Open question below.)
+  (per-browser, not global). Disabled by default; the user opts in.
 - **End-of-video behavior**: on `ended`, if auto-play is on, fetch
   `/api/videos/:id/next`; play the returned video in place (same player,
   replace source). Show a tiny "Now playing after auto-play" toast/now-
@@ -165,24 +163,22 @@ If the user wants richer "style" signals later, the right place is a new
 2. UI tour on the NAS (video view + playlist playback view).
 3. Docs: README section "Auto-play", PLAN.md entry.
 
-## Open questions (to confirm with the user)
+## Decisions (confirmed by the user)
 
-1. **Default toggle state** — enabled or disabled? Enabled means auto-play
-   is on by default, which may be surprising for a quick demo. Default
-   recommendation: **enabled** (the issue's stated goal), togglable per
-   browser.
-2. **Scope of the suggestion** — should auto-play live only in the
-   standalone video view, or also in the playlist playback view? Plan says
-   playlist uses positional advance + tag-similarity fallback; confirm
-   that's the right behavior.
-3. **"Style" beyond tags** — should we add a `style` field (music /
-   talk / etc.) to the Video model so the scoring can use it directly, or
-   rely on tags alone? Tags are zero-cost; a new field requires a schema
-   migration + ingest-time population. Recommend **tags-only for auto-play
-   in Phase 1**; defer the `style` field to a later issue.
-4. **How to track recently-played videos** — should loop-prevention state
-   persist across browser sessions (localStorage) or stay in-memory (page
-   session)? Recommend in-memory + a small localStorage fallback.
+1. **Default toggle state** — **disabled** (opt-in); the user explicitly wants
+   auto-play but with no surprise, so it's off by default and can be enabled
+   per browser via the toggle.
+2. **Scope** — playlist playback view uses **positional advance** (next playlist
+   item in playlist order), with a **tag-similarity fallback** only at the
+   end of the playlist. The standalone video view uses tag-similarity
+   throughout. Confirmed.
+3. **"Style" beyond tags** — **tags-only** for auto-play. No `style` field is
+   added; scoring relies on shared tags + favorite + recency. (The
+   `style` field may be revisited as a later issue.)
+4. **Loop prevention** — **in-memory** (session scope); no localStorage persistence.
+
+(Open questions 1–4 as written above were the proposal; this is the confirmed
+resolution.)
 
 ## Acceptance criteria
 

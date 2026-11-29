@@ -1,3 +1,4 @@
+pub mod auto_play;
 pub mod audio_bake;
 pub mod auth;
 pub mod cancel;

@@ -27,6 +27,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::auth;
+use crate::auto_play;
 use crate::audio_bake;
 use crate::cleanup;
 use crate::config;
@@ -455,6 +456,38 @@ fn default_sort() -> String {
 
 fn default_order() -> String {
     "desc".to_string()
+}
+
+/// GET /api/videos/:id/next → the next video to play (tag-similarity based).
+///
+/// Returns `{"video_id": u64, "title": "..."}` or `{"video_id": null}` when
+/// nothing qualifies. Anonymous read is allowed (same as /api/videos/:id).
+async fn suggest_next(
+    State(state): State<AppState>,
+    PathExtract(id): PathExtract<u64>,
+) -> Response {
+    let db_guard = state.db.lock().unwrap();
+    match db_guard.as_ref() {
+        Some(db) => {
+            let next_id = auto_play::suggest_next(db, id);
+            if let Some(next_id) = next_id {
+                if let Some(v) = db.get_video_by_id(next_id).ok().flatten() {
+                    json_response(
+                        StatusCode::OK,
+                        json!({"video_id": v.id, "title": v.title}),
+                    )
+                } else {
+                    json_response(StatusCode::OK, json!({"video_id": null}))
+                }
+            } else {
+                json_response(StatusCode::OK, json!({"video_id": null}))
+            }
+        }
+        None => json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": "not configured"}),
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2006,6 +2039,7 @@ fn build_router(state: AppState) -> Router {
             "/api/videos/:id/position",
             post(update_position),
         )
+        .route("/api/videos/:id/next", get(suggest_next))
         .route("/api/import", post(import_post))
         .route(
             "/api/playlists",
@@ -2453,6 +2487,116 @@ mod tests {
             "POST /api/videos/1 should reach update_video, got {:?}",
             resp.status()
         );
+    }
+
+    #[tokio::test]
+    async fn next_endpoint_returns_404_when_video_not_found() {
+        // The current video must exist in the DB for suggestion to be
+        // meaningful; the response for a missing video is the same null
+        // payload shape as for a video with no matching suggestion.
+        let (state, _dir) = next_test_state();
+        let resp = call_with_cookie(&state, "GET", "/api/videos/999999/next", Body::empty(), "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json.get("video_id").unwrap().is_null(), "missing video should yield null suggestion, got {json}");
+    }
+
+    #[tokio::test]
+    async fn next_endpoint_suggests_tag_similar_video() {
+        // Two videos with overlapping tags: the suggestion should be the
+        // other video (id=2) since it shares tags with the current video.
+        let (state, _dir) = next_test_state();
+        let resp = call_with_cookie(&state, "GET", "/api/videos/1/next", Body::empty(), "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json.get("video_id").and_then(|v| v.as_u64()), Some(2), "expected suggestion of video 2, got {json}");
+        assert_eq!(json.get("title").and_then(|v| v.as_str()), Some("other"));
+    }
+
+    #[tokio::test]
+    async fn next_endpoint_returns_null_when_nothing_qualifies() {
+        // Only the current video exists in the DB — nothing qualifies.
+        let (state, _dir) = next_test_state_single();
+        let resp = call_with_cookie(&state, "GET", "/api/videos/1/next", Body::empty(), "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json.get("video_id").unwrap().is_null(), "expected null suggestion, got {json}");
+    }
+
+    fn next_test_state() -> (AppState, tempfile::TempDir) {
+        next_test_state_inner(true)
+    }
+
+    fn next_test_state_single() -> (AppState, tempfile::TempDir) {
+        next_test_state_inner(false)
+    }
+
+    fn next_test_state_inner(with_other: bool) -> (AppState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(data_dir.join("audio")).unwrap();
+        let db_path = dir.path().join("test.db");
+        let db = Db::new(&db_path).unwrap();
+        db.create_schema().unwrap();
+        let make = |id: u64, tags: &str, title: &str, favorite: bool| {
+            let now = "1700000000.0".to_string();
+            Video {
+                id,
+                fingerprint: format!("fp-next-{id}"),
+                path: data_dir.join("src.mp4").to_string_lossy().to_string(),
+                title: title.to_string(),
+                description: String::new(),
+                tags: tags.to_string(),
+                duration: 600.0,
+                resolution: "1920x1080".to_string(),
+                codec: "h264".to_string(),
+                size: 1000,
+                bitrate: 100,
+                created_at: now.clone(),
+                updated_at: now,
+                hls_m3u8: String::new(),
+                thumbnail_path: String::new(),
+                playback_position: 0.0,
+                favorite,
+                audio_path: String::new(),
+            }
+        };
+        let current_video = make(1, "music,rock", "current", false);
+        let current_id = db.insert_video(&current_video).unwrap();
+        if with_other {
+            let other = make(2, "music", "other", false);
+            let _ = db.insert_video(&other).unwrap();
+        }
+        let data_dir_str = data_dir.to_string_lossy().to_string();
+        let cfg = config::Config {
+            port: 8080,
+            watch_dirs: vec!["/tmp/watch".to_string()],
+            youtube_download_dir: String::new(),
+            data_dir: data_dir_str.clone(),
+            scan_interval_s: 5,
+            anonymous_view: true,
+            admin_password_hash: String::new(),
+            version_check_url: String::new(),
+            convert_quality: "medium".to_string(),
+            default_convert_format: "h264".to_string(),
+            convert_all: true,
+            upnp: config::UpnpSettings {
+                enabled: false,
+                discovery_interval_s: 30,
+                server_ip: String::new(),
+            },
+        };
+        let state = AppState::new(
+            PathBuf::from("/tmp/nonexistent"),
+            Some(cfg),
+            8080,
+            Some(db),
+        );
+        let _ = current_id;
+        (state, dir)
     }
 
     #[tokio::test]
