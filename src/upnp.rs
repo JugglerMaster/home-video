@@ -116,7 +116,9 @@ async fn msearch(timeout: Duration) -> Result<Vec<(String, String)>> {
     let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
     // The local bind address; responses are unicast back to it.
     let _local = socket.local_addr()?;
-    let packet = "M-SEARCH * HTTP/1.1\r\nHost: 239.255.255.250:1900\r\nUPnP-Version: UPnP/1.0 Multicast\r\nCache-Control: no-cache\r\nCRLF: 0\r\n\r\n".to_string();
+    // Per the UPnP spec, Sonos devices only respond to M-SEARCH with a
+    // MAN, MX and ST for ZonePlayer (the URN they identify with).
+    let packet = "M-SEARCH * HTTP/1.1\r\nHost: 239.255.255.250:1900\r\nMAN: ssdp:discover\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:ZonePlayer:1\r\nUPnP-Version: UPnP/1.0\r\nCache-Control: max-age=1\r\n\r\n".to_string();
     let dest = SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900);
     socket.send_to(packet.as_bytes(), SocketAddr::V4(dest)).await?;
 
