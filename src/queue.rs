@@ -100,6 +100,15 @@ impl Store {
     pub fn get(&self, id: u64) -> Option<Job> {
         self.jobs.lock().unwrap().iter().find(|j| j.id == id).cloned()
     }
+
+    /// Remove a job and return it, or None if the id is unknown. The job is
+    /// dropped from the store entirely (no in-memory tracking left).
+    pub fn remove(&mut self, id: u64) -> Option<Job> {
+        let mut jobs = self.jobs.lock().unwrap();
+        let pos = jobs.iter().position(|j| j.id == id)?;
+        let job = jobs.remove(pos);
+        Some(job)
+    }
 }
 
 

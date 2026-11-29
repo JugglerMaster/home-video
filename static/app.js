@@ -304,7 +304,7 @@ function renderConversionQueue(jobs) {
 
         const retryBtn = isFailed
             ? (j.source_exists === false
-                ? " <span class='cq-retry-note'>missing source — cannot retry</span>"
+                ? " <span class='cq-retry-note'>missing source — cannot retry</span> <button class='small-btn cq-remove' data-remove-job='" + (j.id || "") + "'>Remove</button>"
                 : " <button class='small-btn' data-retry-video='" + j.video_id + "' data-retry-job='" + (j.id || "") + "'>Retry</button>")
             : "";
 
@@ -337,6 +337,24 @@ function renderConversionQueue(jobs) {
             }
             fetch(url, {
                 method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: "{}"
+            }).then(function () {
+                loadConversionQueue();
+            }).catch(function () {
+                btn.disabled = false;
+            });
+        });
+    });
+
+    // Remove — drop an orphaned in-memory job (no source) from the queue.
+    list.querySelectorAll("[data-remove-job]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            const jobId = btn.dataset.removeJob;
+            if (!jobId) return;
+            btn.disabled = true;
+            fetch("/api/queue/jobs/" + jobId, {
+                method: "DELETE",
                 headers: { "Content-Type": "application/json" },
                 body: "{}"
             }).then(function () {

@@ -1020,6 +1020,63 @@ async fn retry_import_job(
     }
 }
 
+/// DELETE /api/queue/jobs/:id → remove an in-memory queue job (admin-only).
+///
+/// Orphaned jobs — e.g. after the video was deleted from the library (its
+/// DB row and source file are already gone) — no longer exist in the DB, so
+/// the queue's list merge can never learn about them. This handler drops the
+/// job from the in-memory store and best-effort cleans any leftover
+/// artifacts (source file, thumbnail, audio, HLS dir) found under the job's
+/// source path. It is idempotent: missing files are silently skipped.
+async fn delete_queue_job(
+    State(state): State<AppState>,
+    PathExtract(id): PathExtract<u64>,
+    req: Request<Body>,
+) -> Response {
+    if !is_authenticated(&state, &req) {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
+    }
+    // Required: get the job first (and its job id for cleanup).
+    let job = {
+        let queue = state.queue.lock().unwrap();
+        queue.get(id)
+    };
+    let job = match job {
+        Some(j) => j,
+        None => return json_response(StatusCode::NOT_FOUND, json!({"error": "job not found"})),
+    };
+
+    // Best-effort artifact cleanup for this job. The DB row is usually already
+    // deleted (this is an orphaned job), so drive cleanup off the job itself.
+    let cfg = {
+        let guard = state.config.lock().unwrap();
+        match &*guard {
+            Some(c) => c.clone(),
+            None => return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"})),
+        }
+    };
+    let data_dir = std::path::PathBuf::from(&cfg.data_dir);
+
+    // Source file: remove if still on disk.
+    if let Some(src) = job.source_path.as_ref() {
+        let _ = std::fs::remove_file(src);
+    }
+    // Thumbnail / audio / HLS dir — only the job's own ids are cleaned.
+    if let Some(vid) = job.video_id {
+        let _ = std::fs::remove_dir_all(data_dir.join("hls").join(format!("{vid}")));
+        let _ = std::fs::remove_file(data_dir.join("thumbnails").join(format!("{vid}.jpg")));
+        let _ = std::fs::remove_file(data_dir.join("audio").join(format!("{vid}.m4a")));
+    }
+
+    // Drop the job from the in-memory store.
+    {
+        let mut queue = state.queue.lock().unwrap();
+        queue.remove(id);
+    }
+
+    json_response(StatusCode::OK, json!({"ok": true, "removed": 1}))
+}
+
 /// POST /api/import → import a YouTube URL (single video or playlist).
 /// Admin-only.
 async fn import_post(State(state): State<AppState>, req: Request<Body>) -> Response {
@@ -1907,6 +1964,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/queue", get(list_queue).post(add_to_queue))
         .route("/api/queue/jobs", get(list_import_jobs))
         .route("/api/queue/jobs/:id/retry", post(retry_import_job))
+        .route("/api/queue/jobs/:id", delete(delete_queue_job))
         .route(
             "/api/queue/:id",
             delete(remove_from_queue),

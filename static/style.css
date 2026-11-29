@@ -199,6 +199,16 @@ h3 { margin-top: 1.5rem; }
     color: var(--muted);
     font-style: italic;
 }
+.cq-remove {
+    margin-left: 0.35rem;
+    background: #262633;
+    border-color: var(--border);
+    color: #e0a3a3;
+}
+.cq-remove:hover {
+    border-color: #e0a3a3;
+    color: #f3d3d3;
+}
 .cq-unknown { background: #f0e6e0; color: #8a6b4d; }
 #tab-queue .placeholder { margin-top: 0.5rem; }
 .card-checkbox-label {
