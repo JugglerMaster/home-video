@@ -141,6 +141,10 @@ async fn msearch(timeout: Duration) -> Result<Vec<(String, String)>> {
 }
 
 /// Parse an SSDP UPnP-Response packet, returning (usn, location) if present.
+///
+/// Some devices announce themselves via the NT header (e.g. `NT: upnp:sonic-ZonePlayer`)
+/// while others leave the NT empty and announce via the USN (older firmware uses
+/// `urn:schemas-upnp-org:device:ZonePlayer:1`). Both are accepted.
 fn parse_response(packet: &str) -> Option<(String, String)> {
     let first_line = packet.lines().next()?;
     if !first_line.starts_with("UPnP-Response") {
@@ -149,6 +153,15 @@ fn parse_response(packet: &str) -> Option<(String, String)> {
     let usn = header(packet, "USN")?;
     let location = header(packet, "HTTP-Location")
         .or_else(|| header(packet, "Location"))?;
+    // Sonos announces via ST/NT/USN. Accept any of those with "ZonePlayer".
+    let nt = header(packet, "NT").unwrap_or_default();
+    let st = header(packet, "ST").unwrap_or_default();
+    let sonos = nt.contains("ZonePlayer")
+        || st.contains("ZonePlayer")
+        || usn.contains("ZonePlayer");
+    if !sonos {
+        return None;
+    }
     Some((usn, location))
 }
 
@@ -211,14 +224,9 @@ fn service_control_url(xml: &str, key: &str) -> Option<String> {
 
 /// Parse a device XML description into a `Speaker`.
 ///
-/// Requires the USN to contain `ZonePlayer` (the Sonos device URN) — so
-/// plain AV-transport devices are not added (spec D2).
+/// The response already validated the ZonePlayer / Sonos signal (via NT/ST/USN)
+/// so the XML description is only used to extract room name and control URLs.
 fn parse_description(xml: &str, usn: String) -> Result<Speaker> {
-    if !usn.contains("ZonePlayer") {
-        return Err(anyhow::anyhow!(
-            "not a Sonos (ZonePlayer) device - USN {usn:?}"
-        ));
-    }
     let name = xml_field(xml, "friendlyName")
         .unwrap_or_else(|| "Unknown speaker".to_string());
     let av = service_control_url(xml, "AVTransport")
@@ -404,22 +412,32 @@ mod tests {
     }
 
     #[test]
-    fn parse_description_requires_zoneplayer_usn() {
-        let xml = sonos_xml();
-        // Sonos-like USN passes.
+    fn parse_description_requires_zoneplayer_signal() {
+        // parse_description itself no longer gates on USN (the SSDP response
+        // does); it returns the parsed speaker for any valid description.
         let speaker = parse_description(
-            xml,
+            sonos_xml(),
             "uuid:public-uuid:urn:schemas-upnp-org:service:ZonePlayer:1".to_string(),
         )
         .unwrap();
         assert_eq!(speaker.name, "Living Room");
         assert_eq!(speaker.av_transport_url, "http://192.168.1.10:5000/MediaRenderer/AVTransport/Control");
         assert_eq!(speaker.rendering_control_url, "http://192.168.1.10:5000/MediaRenderer/RenderingControl/Control");
+    }
 
-        // Non-Sonos device is rejected.
-        let err = parse_description(xml, "uuid:public-uuid:urn:schemas-upnp-org:service:AV1:1".to_string())
-            .unwrap_err();
-        assert!(err.to_string().contains("ZonePlayer"));
+    #[test]
+    fn parse_response_accepts_nt_header() {
+        // A modern Sonos device announces via NT only (no ZonePlayer USN).
+        let packet = "UPnP-Response: HTTP/1.1\r\n\r\nNT: upnp:sonic-ZonePlayer\r\nUSN: uuid:cafebabe\r\nLocation: http://192.168.1.20:5000/description.xml\r\n\r\n";
+        let (usn, loc) = parse_response(packet).unwrap();
+        assert_eq!(usn, "uuid:cafebabe");
+        assert_eq!(loc, "http://192.168.1.20:5000/description.xml");
+    }
+
+    #[test]
+    fn parse_response_rejects_non_sonos() {
+        let packet = "UPnP-Response: HTTP/1.1\r\n\r\nNT: upnp:sony-av-Receiver\r\nUSN: uuid:feedface\r\nLocation: http://192.168.1.30:5000/description.xml\r\n\r\n";
+        assert!(parse_response(packet).is_none());
     }
 
     #[test]
