@@ -4,7 +4,7 @@
 // Uses real ffmpeg/ffprobe (present in the runtime image and dev env) and a
 // real temp DB, so these catch regressions in the external-binary paths.
 
-use home_video::{config::Config, db::Db, ingest, server::AppState, upnp};
+use home_video::{config::Config, db::Db, import, ingest, server::AppState, upnp};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -353,3 +353,31 @@ async fn full_ingest_dedupe_skips_existing_fingerprint() {
     assert_eq!(count, 1, "expected 1 video, got {count}");
 }
 
+
+// ---------------------------------------------------------------------------
+// Import queue: URL param parsing (pure logic, no network)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn url_query_param_extracts_index_from_playlist_url() {
+    // A watched-video URL from a playlist carries index=N — importing it must
+    // be treated as a single video, not a playlist dump.
+    let url = "https://m.youtube.com/watch?v=53o3vkWsd-A&list=RD53o3vkWsd-A&index=1&pp=8AUBoAcB0gcJCTcIAYcqIYzv";
+    assert_eq!(import::url_query_param(url, "index"), Some("1".to_string()));
+    assert_eq!(import::url_query_param(url, "list"), Some("RD53o3vkWsd-A".to_string()));
+    assert_eq!(import::url_query_param(url, "v"), Some("53o3vkWsd-A".to_string()));
+    assert_eq!(import::url_query_param(url, "missing"), None);
+    // A plain watch URL has no index.
+    assert_eq!(import::url_query_param("https://www.youtube.com/watch?v=abc", "index"), None);
+    // Empty query string / bare URL.
+    assert_eq!(import::url_query_param("https://www.youtube.com/watch", "index"), None);
+}
+
+#[test]
+fn url_query_param_does_not_match_prefix_keys() {
+    // "index" should not match "index_count" / "index_value" — the key must
+    // be matched exactly, otherwise prefix collisions would silently import
+    // wrong videos.
+    let url = "https://www.youtube.com/watch?v=x&index_count=5&x=y";
+    assert_eq!(import::url_query_param(url, "index"), None);
+}

@@ -706,6 +706,10 @@ async fn remove_from_queue(
 #[derive(Deserialize)]
 struct ImportRequest {
     pub url: String,
+    /// When set, a plain playlist URL proceeds to actually create jobs.
+    /// Without this, a playlist URL yields a Preview (409) with title + count.
+    #[serde(default)]
+    pub confirm_playlist: bool,
 }
 
 /// GET /api/queue/jobs → list the in-memory YouTube import job queue.
@@ -775,8 +779,19 @@ async fn import_post(State(state): State<AppState>, req: Request<Body>) -> Respo
     if url.is_empty() {
         return json_response(StatusCode::BAD_REQUEST, json!({"error": "url is required"}));
     }
-    match import::import(&state, &url).await {
-        Ok(result) => json_response(
+    match import::import(&state, &url, body.confirm_playlist).await {
+        Ok(import::ImportOutcome::Preview {
+            playlist_title,
+            count,
+        }) => json_response(
+            StatusCode::CONFLICT,
+            json!({
+                "needs_confirmation": true,
+                "playlist_title": playlist_title,
+                "count": count,
+            }),
+        ),
+        Ok(import::ImportOutcome::Queued(result)) => json_response(
             StatusCode::OK,
             json!({
                 "jobs": result.jobs,

@@ -1040,12 +1040,7 @@ function init() {
             loadPlaylists();
         });
     });
-    document.getElementById("import-btn").addEventListener("click", () => {
-        const url = document.getElementById("youtube-url").value.trim();
-        if (!url) return;
-        const btn = document.getElementById("import-btn");
-        const msgEl = document.getElementById("import-error");
-        const oldText = btn.textContent;
+    function queueImport(url, confirmPlaylist, btn, msgEl) {
         btn.textContent = "Importing\u2026";
         btn.disabled = true;
         msgEl.textContent = "";
@@ -1053,8 +1048,23 @@ function init() {
         fetch("/api/import", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ url })
+            body: JSON.stringify({ url, confirm_playlist: !!confirmPlaylist })
         }).then(function (r) {
+            if (r.status === 409) {
+                // Playlist URL — the server is asking for explicit confirmation.
+                return r.json().then(function (j) {
+                    const title = (j.playlist_title || "this playlist").trim();
+                    const count = (j.count || 0);
+                    const ok = window.confirm(
+                        "Import the whole playlist \u201c" + title + "\u201d — " + count +
+                        " videos (async)?\n\nThis downloads and converts every video below."
+                    );
+                    if (!ok) {
+                        throw new Error("Cancelled.");
+                    }
+                    return queueImport(url, true, btn, msgEl);
+                });
+            }
             if (!r.ok) {
                 let msg = "Import failed (HTTP " + r.status + ")";
                 if (r.status === 401) msg = "Import requires admin login \u2014 log in first.";
@@ -1063,19 +1073,29 @@ function init() {
             return r.json();
         }).then(function (j) {
             const n = (j.jobs || []).length;
-            msgEl.textContent = n > 0 ? "Queued " + n + " video(s) for conversion." : "No videos returned.";
+            msgEl.textContent = n > 0 ? "Added to the queue (" + n + " video(s))." : "No videos returned.";
             msgEl.className = "success";
             document.getElementById("youtube-url").value = "";
             renderLibrary();
             // Jump to the Conversion Queue to watch the import progress live.
             activate("queue");
         }).catch(function (e) {
-            msgEl.textContent = e.message;
-            msgEl.className = "error";
+            if (e && e.message && e.message.indexOf("Cancelled") >= 0) {
+                msgEl.textContent = "";
+                msgEl.className = "error";
+            } else {
+                msgEl.textContent = e.message;
+                msgEl.className = "error";
+            }
         }).finally(function () {
-            btn.textContent = oldText;
+            btn.textContent = "Import";
             btn.disabled = false;
         });
+    }
+    document.getElementById("import-btn").addEventListener("click", () => {
+        const url = document.getElementById("youtube-url").value.trim();
+        if (!url) return;
+        queueImport(url, false, document.getElementById("import-btn"), document.getElementById("import-error"));
     });
     document.getElementById("save-settings").addEventListener("click", () => {
         const payload = currentSettingsFormValues();

@@ -37,15 +37,32 @@ const VIDEO_EXTS: [&str; 6] = ["mp4", "mkv", "webm", "mov", "flv", "avi"];
 
 /// Run `yt-dlp --dump-json` and return the parsed metadata.
 ///
-/// Returns a JSON object for a single video, or a JSON array (one object per
-/// entry, each carrying `playlist_title`) for a playlist.
-async fn yt_dump_json(url: &str) -> Result<serde_json::Value> {
+/// Extract a query parameter value from a URL (e.g. `index=1` → "1").
+/// Exposed for unit tests.
+pub fn url_query_param(url: &str, key: &str) -> Option<String> {
+    let query = url.split('?').nth(1)?;
+    for pair in query.split('&') {
+        if let Some(value) = pair.strip_prefix(&format!("{key}=")) {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+/// Returns one JSON object per video (yt-dlp --dump-json emits one JSON object
+/// per line). `playlist_items` restricts the output to a single playlist
+/// index — so a URL like `?v=X&list=Y&index=1` yields one entry.
+async fn yt_dump_json(url: &str, playlist_items: Option<&str>) -> Result<Vec<serde_json::Value>> {
     let url = url.to_string();
+    let playlist_items_owned = playlist_items.map(|s| s.to_string());
     let out = spawn_blocking(move || -> anyhow::Result<std::process::Output> {
-        std::process::Command::new("yt-dlp")
-            .arg("--dump-json")
-            .arg(&url)
-            .output()
+        let mut cmd = std::process::Command::new("yt-dlp");
+        cmd.arg("--dump-json");
+        if let Some(items) = playlist_items_owned {
+            cmd.arg("--playlist-items").arg(items);
+        }
+        cmd.arg(&url);
+        cmd.output()
             .context("run yt-dlp --dump-json")
     })
     .await
@@ -58,8 +75,17 @@ async fn yt_dump_json(url: &str) -> Result<serde_json::Value> {
         ));
     }
     let json = String::from_utf8_lossy(&out.stdout);
-    serde_json::from_str(&json)
-        .with_context(|| format!("parse yt-dlp JSON: {json}"))
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    for line in json.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let value = serde_json::from_str::<serde_json::Value>(line)
+            .with_context(|| format!("parse yt-dlp JSON line: {line}"))?;
+        entries.push(value);
+    }
+    Ok(entries)
 }
 
 /// Download a single video to `dir`, using the video id as the filename base
@@ -164,9 +190,20 @@ struct VideoEntry {
     title: String,
 }
 
+/// Outcome of an import request — either a preview (playlist not yet confirmed)
+/// or the spawned background job.
+pub enum ImportOutcome {
+    /// Playlist URL detected but the user has not confirmed — return count + title.
+    Preview { playlist_title: Option<String>, count: usize },
+    /// Jobs were created and are running in the background.
+    Queued(ImportResult),
+}
+
 /// Import a YouTube URL (single video or playlist). Spawns a background task
-/// and returns the job ids immediately.
-pub async fn import(state: &AppState, url: &str) -> Result<ImportResult> {
+/// and returns the job ids immediately. `confirm_playlist` must be true to
+/// actually start a playlist import; without it, a playlist URL yields a
+/// Preview outcome instead of creating jobs.
+pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Result<ImportOutcome> {
     // Ensure the download dir exists.
     let youtube_download_dir = {
         let cfg = state.config.lock().unwrap();
@@ -179,13 +216,16 @@ pub async fn import(state: &AppState, url: &str) -> Result<ImportResult> {
     std::fs::create_dir_all(&download_root).context("create youtube_download_dir")?;
 
     // Metadata: determines playlist-ness, per-video title, per-video URL.
-    let metadata = yt_dump_json(url).await?;
-    let is_playlist = metadata.is_array();
+    // A URL like `?v=ID&list=PL&index=1` is a single video from a playlist —
+    // we import that one video (yt-dlp's --playlist-items 1 filters the dump
+    // to a single entry). A plain playlist URL dumps every entry.
+    let index = url_query_param(url, "index");
+    let is_playlist = url.contains("list=");
+    let metadata = yt_dump_json(url, index.as_deref()).await?;
 
     let playlist_title = if is_playlist {
         metadata
-            .as_array()
-            .and_then(|arr| arr.first())
+            .first()
             .and_then(|v| v.get("playlist_title").and_then(|t| t.as_str()))
             .map(|s| s.to_string())
     } else {
@@ -193,44 +233,40 @@ pub async fn import(state: &AppState, url: &str) -> Result<ImportResult> {
     };
 
     let mut entries: Vec<VideoEntry> = Vec::new();
-    if !is_playlist {
-        let title = metadata
+    for v in &metadata {
+        let id = v
+            .get("id")
+            .and_then(|t| t.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let title = v
             .get("title")
-            .and_then(|v| v.as_str())
+            .and_then(|t| t.as_str())
             .map(|s| s.to_string())
             .unwrap_or_else(|| "Untitled".to_string());
-        // id is not needed for a single-video import (the URL already implies it).
-        let video_url = metadata
-            .get("webpage_url")
-            .and_then(|v| v.as_str())
-            .or_else(|| metadata.get("url").and_then(|v| v.as_str()))
-            .unwrap_or(url)
-            .to_string();
+        // Always download via a clean watch URL — a playlist URL would make
+        // yt-dlp download the whole playlist again.
+        let video_url = if id.is_empty() {
+            url.to_string()
+        } else {
+            format!("https://www.youtube.com/watch?v={id}")
+        };
         entries.push(VideoEntry { url: video_url, title });
-    } else if let Some(arr) = metadata.as_array() {
-        for v in arr {
-            let id = v
-                .get("id")
-                .and_then(|t| t.as_str())
-                .unwrap_or_default()
-                .to_string();
-            let title = v
-                .get("title")
-                .and_then(|t| t.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "Untitled".to_string());
-            let video_url = if id.is_empty() {
-                url.to_string()
-            } else {
-                format!("https://www.youtube.com/watch?v={id}")
-            };
-            entries.push(VideoEntry { url: video_url, title });
-        }
     }
 
     // Bail out with a proper error if nothing came back from yt-dlp.
     if entries.is_empty() {
         return Err(anyhow::anyhow!("yt-dlp returned no videos"));
+    }
+
+    // Preview gate: a plain playlist URL (not a single-video-from-playlist URL)
+    // requires explicit confirmation — the user shouldn't be queued into dozens
+    // of downloads without seeing the count.
+    if is_playlist && !index.is_some() && !confirm_playlist {
+        return Ok(ImportOutcome::Preview {
+            playlist_title: playlist_title.clone(),
+            count: entries.len(),
+        });
     }
 
     // A per-import subdirectory so downloaded files don't collide across imports.
@@ -393,11 +429,11 @@ pub async fn import(state: &AppState, url: &str) -> Result<ImportResult> {
         }
     });
 
-    Ok(ImportResult {
+    Ok(ImportOutcome::Queued(ImportResult {
         jobs: job_ids,
         expected: entries.len(),
         playlist_title,
-    })
+    }))
 }
 
 /// Re-run a failed job: retry the download (if the source file is missing) or
