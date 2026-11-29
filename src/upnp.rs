@@ -147,7 +147,10 @@ async fn msearch(timeout: Duration) -> Result<Vec<(String, String)>> {
 /// `urn:schemas-upnp-org:device:ZonePlayer:1`). Both are accepted.
 fn parse_response(packet: &str) -> Option<(String, String)> {
     let first_line = packet.lines().next()?;
-    if !first_line.starts_with("UPnP-Response") {
+    // Sonos responds with a plain HTTP status line, e.g. "HTTP/1.1 200 OK";
+    // some devices prefix with the SSDP-Request type. Accept either.
+    let first_line_lower = first_line.to_lowercase();
+    if !first_line_lower.starts_with("upnp-response") && !first_line_lower.starts_with("http/") {
         return None;
     }
     let usn = header(packet, "USN")?;
@@ -428,7 +431,7 @@ mod tests {
     #[test]
     fn parse_response_accepts_nt_header() {
         // A modern Sonos device announces via NT only (no ZonePlayer USN).
-        let packet = "UPnP-Response: HTTP/1.1\r\n\r\nNT: upnp:sonic-ZonePlayer\r\nUSN: uuid:cafebabe\r\nLocation: http://192.168.1.20:5000/description.xml\r\n\r\n";
+        let packet = "HTTP/1.1 200 OK\r\nNT: upnp:sonic-ZonePlayer\r\nUSN: uuid:cafebabe\r\nLocation: http://192.168.1.20:5000/description.xml\r\n\r\n";
         let (usn, loc) = parse_response(packet).unwrap();
         assert_eq!(usn, "uuid:cafebabe");
         assert_eq!(loc, "http://192.168.1.20:5000/description.xml");
@@ -436,7 +439,7 @@ mod tests {
 
     #[test]
     fn parse_response_rejects_non_sonos() {
-        let packet = "UPnP-Response: HTTP/1.1\r\n\r\nNT: upnp:sony-av-Receiver\r\nUSN: uuid:feedface\r\nLocation: http://192.168.1.30:5000/description.xml\r\n\r\n";
+        let packet = "HTTP/1.1 200 OK\r\nNT: upnp:sony-av-Receiver\r\nUSN: uuid:feedface\r\nLocation: http://192.168.1.30:5000/description.xml\r\n\r\n";
         assert!(parse_response(packet).is_none());
     }
 
