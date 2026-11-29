@@ -225,13 +225,39 @@ fn service_control_url(xml: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Extract the room name shown in the Sonos app, falling back to device name.
+fn room_name(xml: &str) -> String {
+    xml_field(xml, "roomName")
+        .or_else(|| xml_field(xml, "displayName"))
+        .or_else(|| xml_field(xml, "friendlyName"))
+        .unwrap_or_else(|| "Unknown speaker".to_string())
+}
+
+/// Resolve a service control URL from an XML description against the device
+/// `location`. Sonos XML files use relative paths like `/MediaRenderer/AVTransport/Control`
+/// while some devices use absolute URLs.
+fn resolve_control_url(location: &str, relative: &str) -> String {
+    if relative.starts_with("http") {
+        return relative.to_string();
+    }
+    // Strip "http://host/..." from the location to get the host.
+    let host = location
+        .split("/")
+        .skip(2) // skip ["http:", ""]
+        .next() // host
+        .map(|h| {
+            // Host may include port; keep as-is.
+            format!("http://{h}")
+        })
+        .unwrap_or_else(|| location.to_string());
+    format!("{host}/{relative}", relative = relative.trim_start_matches('/'))
+}
+
 /// Parse a device XML description into a `Speaker`.
 ///
-/// The response already validated the ZonePlayer / Sonos signal (via NT/ST/USN)
-/// so the XML description is only used to extract room name and control URLs.
-fn parse_description(xml: &str, usn: String) -> Result<Speaker> {
-    let name = xml_field(xml, "friendlyName")
-        .unwrap_or_else(|| "Unknown speaker".to_string());
+/// The response already validated the ZonePlayer / Sonos signal (via NT/ST/USN).
+fn parse_description(xml: &str, usn: String, location: &str) -> Result<Speaker> {
+    let name = room_name(xml);
     let av = service_control_url(xml, "AVTransport")
         .or_else(|| service_control_url(xml, "urn:upnpan:avtransport:1"))
         .ok_or(anyhow::anyhow!("no AVTransport control URL"))?;
@@ -241,8 +267,8 @@ fn parse_description(xml: &str, usn: String) -> Result<Speaker> {
     Ok(Speaker {
         usn,
         name,
-        av_transport_url: av,
-        rendering_control_url: rc,
+        av_transport_url: resolve_control_url(location, &av),
+        rendering_control_url: resolve_control_url(location, &rc),
         last_seen: SystemTime::now(),
     })
 }
@@ -254,7 +280,7 @@ pub async fn discover_once(client: &Client, store: &SpeakerStore) {
             println!("[upnp] discovery: {} SSDP response(s)", responses.len());
             for (usn, location) in responses {
             if let Ok(desc) = fetch_description(client, &location).await {
-                if let Ok(speaker) = parse_description(&desc, usn) {
+                if let Ok(speaker) = parse_description(&desc, usn.clone(), &location) {
                     store.upsert(speaker);
                 }
             }
@@ -421,6 +447,7 @@ mod tests {
         let speaker = parse_description(
             sonos_xml(),
             "uuid:public-uuid:urn:schemas-upnp-org:service:ZonePlayer:1".to_string(),
+            "http://192.168.1.10:5000/xml/device_description.xml",
         )
         .unwrap();
         assert_eq!(speaker.name, "Living Room");
@@ -450,6 +477,7 @@ mod tests {
         let err = parse_description(
             &no_av,
             "urn:schemas-upnp-org:service:ZonePlayer:1".to_string(),
+            "http://192.168.1.10:5000/xml/device_description.xml",
         )
         .unwrap_err();
         assert!(err.to_string().contains("AVTransport"));
