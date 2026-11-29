@@ -280,9 +280,12 @@ pub async fn discover_once(client: &Client, store: &SpeakerStore) {
             println!("[upnp] discovery: {} SSDP response(s)", responses.len());
             for (usn, location) in responses {
             if let Ok(desc) = fetch_description(client, &location).await {
-                if let Ok(speaker) = parse_description(&desc, usn.clone(), &location) {
-                    store.upsert(speaker);
+                match parse_description(&desc, usn.clone(), &location) {
+                    Ok(speaker) => { store.upsert(speaker.clone()); println!("[upnp] discovered speaker: {:?}", speaker.name); }
+                    Err(e) => println!("[upnp] parse failed: {e}"),
                 }
+            } else {
+                println!("[upnp] fetch_description failed for {usn}: {location}");
             }
             }
         }
