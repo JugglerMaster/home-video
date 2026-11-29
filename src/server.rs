@@ -1339,12 +1339,22 @@ async fn list_conversions(State(state): State<AppState>, _req: Request<Body>) ->
 /// conversions and what's blocking them. Empty list = all clear.
 async fn list_unplayable(State(state): State<AppState>, _req: Request<Body>) -> Response {
     // Public read-only endpoint: surfacing stuck/unplayable videos next to
-    // the in-flight queue gives the user visibility into both.
+    // the in-flight queue gives the user visibility into both. Videos still
+    // being converted are not "failed" — they are in the in-flight queue, so
+    // exclude them here.
+    let inflight_ids: Vec<u64> = state
+        .conversions
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| c.video_id)
+        .collect();
     let db_guard = state.db.lock().unwrap();
     let items: Vec<serde_json::Value> = match &*db_guard {
         Some(db) => match db.get_unplayable_videos() {
             Ok(videos) => videos
                 .iter()
+                .filter(|v| !inflight_ids.contains(&v.id))
                 .map(|v| json!({
                     "video_id": v.id,
                     "title": v.title,

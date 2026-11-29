@@ -385,13 +385,21 @@ pub fn hls(
 }
 
 
+/// Outcome of a successful ingest — the video's id and whether the HLS step
+/// actually produced a playable playlist (`true`) or failed (`false`).
+#[derive(Clone, Debug)]
+pub struct IngestOutcome {
+    pub video_id: u64,
+    pub playable: bool,
+}
+
 /// Ingest a single video file into the app.
 pub async fn ingest(
     state: &AppState,
     path: &Path,
     title: Option<&str>,
     on_progress: Option<std::sync::Arc<std::sync::Mutex<String>>>,
-) -> Result<Option<u64>> {
+) -> Result<Option<IngestOutcome>> {
     let fp = fingerprint(path)?;
 
     // Prefer an explicit title (e.g. from yt-dlp metadata); fall back to the
@@ -555,7 +563,10 @@ pub async fn ingest(
     }
 
     println!("ingested {} (id={})", path.display(), video_id);
-    Ok(Some(video_id))
+    Ok(Some(IngestOutcome {
+        video_id,
+        playable: hls_ok,
+    }))
 }
 
 /// Run a full scan of all watch dirs.

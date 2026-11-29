@@ -287,10 +287,11 @@ async fn full_ingest_pipeline_creates_video_and_artifacts() {
     let state = make_state(data_dir.clone(), db);
     let src = make_video(&dir, "src.mp4");
 
-    let id = ingest::ingest(&state, &src, None, None)
+    let outcome = ingest::ingest(&state, &src, None, None)
         .await
         .expect("ingest")
         .expect("should ingest (new fingerprint)");
+    let id = outcome.video_id;
     assert!(id > 0);
 
     // DB row with metadata.
@@ -333,7 +334,7 @@ async fn full_ingest_dedupe_skips_existing_fingerprint() {
     let id1 = ingest::ingest(&state, &src, None, None)
         .await
         .expect("first ingest")
-        .expect("should ingest");
+        .expect("should ingest").video_id;
     assert!(id1 > 0);
 
     // Same file again → same fingerprint → dedupe (None).

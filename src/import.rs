@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use tokio::task::spawn_blocking;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The result of a yt-dlp import (sent back to the caller immediately — the
 /// actual download and conversion happen in a background task).
@@ -359,12 +360,29 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
                 });
             }
 
-            // 3. Ingest — pass our progress sink into the pipeline.
+            // 3. Ingest — pass our progress sink into the pipeline and poll
+            //    the sink while ingest runs so the queue shows live progress.
             let state_for_ingest = state_bg.clone();
             let source_path_for_ingest = source_path.clone();
             let title_for_ingest = entry.title.clone();
             let sink_src = Arc::new(Mutex::new(String::new()));
             let sink_for_ingest = sink_src.clone();
+            let ingest_done = Arc::new(AtomicBool::new(false));
+            let ingest_done_bg = ingest_done.clone();
+            let sink_poll = sink_src.clone();
+            let state_poll = state_bg.clone();
+            let poll_task = tokio::spawn(async move {
+                while !ingest_done_bg.load(Ordering::Relaxed) {
+                    let line = { sink_poll.lock().unwrap().clone() };
+                    if !line.is_empty() {
+                        let mut queue = state_poll.queue.lock().unwrap();
+                        let _ = queue.update(job_id, |j| {
+                            j.progress_text = Some(line.clone());
+                        });
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+                }
+            });
             let ingest_result = ingest(
                 &state_for_ingest,
                 &source_path_for_ingest,
@@ -372,6 +390,8 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
                 Some(sink_for_ingest),
             )
             .await;
+            ingest_done.store(true, Ordering::Relaxed);
+            let _ = poll_task.await;
 
             // Update the job with the latest line from the conversion.
             let line = {
@@ -379,16 +399,27 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
                 sink.clone()
             };
             match ingest_result {
-                Ok(Some(video_id)) => {
-                    // Success — delete the source file and finish the job.
-                    ingested_ids.push(video_id);
-                    let _ = std::fs::remove_file(source_path.as_path());
-                    let mut queue = state_bg.queue.lock().unwrap();
-                    let _ = queue.update(job_id, |j| {
-                        j.video_id = Some(video_id);
-                        j.status = JobStatus::Done;
-                        j.progress_text = if line.is_empty() { None } else { Some(line) };
-                    });
+                Ok(Some(outcome)) => {
+                    if outcome.playable {
+                        // Success — delete the source file and finish the job.
+                        ingested_ids.push(outcome.video_id);
+                        let _ = std::fs::remove_file(source_path.as_path());
+                        let mut queue = state_bg.queue.lock().unwrap();
+                        let _ = queue.update(job_id, |j| {
+                            j.video_id = Some(outcome.video_id);
+                            j.status = JobStatus::Done;
+                            j.progress_text = if line.is_empty() { None } else { Some(line) };
+                        });
+                    } else {
+                        // HLS failed — keep the source for retry, mark Failed.
+                        eprintln!("import job {job_id}: conversion failed for id {}", outcome.video_id);
+                        let mut queue = state_bg.queue.lock().unwrap();
+                        let _ = queue.update(job_id, |j| {
+                            j.status = JobStatus::Failed;
+                            j.error = Some("conversion failed (video kept in DB as unplayable)".to_string());
+                            j.progress_text = if line.is_empty() { None } else { Some(line) };
+                        });
+                    }
                 }
                 Ok(None) => {
                     // Dedupe hit — video is already in the library.
@@ -510,6 +541,22 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
     let state_for_ingest = state.clone();
     let source_path_for_ingest = source_path.clone();
     let sink_for_ingest = sink_src.clone();
+    let ingest_done = Arc::new(AtomicBool::new(false));
+    let ingest_done_bg = ingest_done.clone();
+    let sink_poll = sink_src.clone();
+    let state_poll = state.clone();
+    let poll_task = tokio::spawn(async move {
+        while !ingest_done_bg.load(Ordering::Relaxed) {
+            let line = { sink_poll.lock().unwrap().clone() };
+            if !line.is_empty() {
+                let mut queue = state_poll.queue.lock().unwrap();
+                let _ = queue.update(job_id, |j| {
+                    j.progress_text = Some(line.clone());
+                });
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        }
+    });
 
     let ingest_result = ingest(
         &state_for_ingest,
@@ -518,21 +565,33 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
         Some(sink_for_ingest),
     )
     .await;
+    ingest_done.store(true, Ordering::Relaxed);
+    let _ = poll_task.await;
 
     let line = {
         let sink = sink_src.lock().unwrap();
         sink.clone()
     };
     match ingest_result {
-        Ok(Some(video_id)) => {
-            let _ = std::fs::remove_file(source_path.as_path());
-            let mut queue = state.queue.lock().unwrap();
-            let _ = queue.update(job_id, |j| {
-                j.video_id = Some(video_id);
-                j.status = JobStatus::Done;
-                j.error = None;
-                j.progress_text = if line.is_empty() { None } else { Some(line) };
-            });
+        Ok(Some(outcome)) => {
+            if outcome.playable {
+                let _ = std::fs::remove_file(source_path.as_path());
+                let mut queue = state.queue.lock().unwrap();
+                let _ = queue.update(job_id, |j| {
+                    j.video_id = Some(outcome.video_id);
+                    j.status = JobStatus::Done;
+                    j.error = None;
+                    j.progress_text = if line.is_empty() { None } else { Some(line) };
+                });
+            } else {
+                // HLS failed — keep the source, mark Failed.
+                let mut queue = state.queue.lock().unwrap();
+                let _ = queue.update(job_id, |j| {
+                    j.status = JobStatus::Failed;
+                    j.error = Some("conversion failed (video kept in DB as unplayable)".to_string());
+                    j.progress_text = if line.is_empty() { None } else { Some(line) };
+                });
+            }
         }
         Ok(None) => {
             let _ = std::fs::remove_file(source_path.as_path());
