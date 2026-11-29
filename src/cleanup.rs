@@ -50,12 +50,24 @@ pub fn delete_video_by_id(cfg: &Config, db: &Db, id: u64) -> Result<Video, Delet
 
     // Remove the source file first — if it can't be deleted, fail loudly and
     // keep the DB row (otherwise the next scan would re-ingest it silently).
-    match std::fs::remove_file(source_path) {
-        Ok(()) => {}
+    // If the file is already gone — e.g. deleted by the host while still
+    // mounted read-only — skip the removal instead of failing loudly.
+    match std::fs::metadata(source_path) {
+        Ok(_) => {
+            match std::fs::remove_file(source_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(DeleteError::Failed(anyhow::anyhow!(
+                        "could not remove source file {source_path:?}: {e}"
+                    )));
+                }
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
             return Err(DeleteError::Failed(anyhow::anyhow!(
-                "could not remove source file {source_path:?}: {e}"
+                "could not stat source file {source_path:?}: {e}"
             )));
         }
     }
