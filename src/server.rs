@@ -1749,6 +1749,22 @@ async fn list_speakers(State(state): State<AppState>, _req: Request<Body>) -> Re
     json_response(StatusCode::OK, json!({ "speakers": speakers }))
 }
 
+/// POST /api/speakers/refresh → force a fresh SSDP discovery pass and return
+/// the refreshed speaker list. Admin-only (a mutating discovery action).
+async fn refresh_speakers(
+    State(state): State<AppState>,
+    req: Request<Body>,
+) -> Response {
+    if !is_authenticated(&state, &req) {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
+    }
+    let client = reqwest::Client::new();
+    upnp::discover_once(&client, &state.speakers).await;
+    let grace = Duration::from_secs(60);
+    let speakers = state.speakers.infos(grace);
+    json_response(StatusCode::OK, json!({ "speakers": speakers }))
+}
+
 /// POST /api/cast/:video_id/:speaker_id → cast a video's pre-baked audio to
 /// a speaker. Admin-only. Optional body: { "volume": <u16, 0..=100> }
 /// (default 50). Path params carry the video and the speaker, so no JSON
@@ -2028,6 +2044,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/conversions", get(list_conversions))
         .route("/api/unplayable", get(list_unplayable))
         .route("/api/speakers", get(list_speakers))
+        .route("/api/speakers/refresh", post(refresh_speakers))
         .route(
             "/api/cast/:video_id/:speaker_id",
             post(cast_to_speaker),
@@ -2293,6 +2310,13 @@ mod tests {
         // fires when the DB row itself has an empty audio_path.
         let resp = call_with_cookie(&state, "GET", "/audio/1", Body::empty(), "").await;
         assert!(resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn refresh_speakers_requires_admin() {
+        let (state, _data, _dir) = audio_test_state(true, true);
+        let resp = call_with_cookie(&state, "POST", "/api/speakers/refresh", Body::empty(), "").await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

@@ -127,9 +127,11 @@
                         <input id="cast-volume" type="range" min="0" max="100" value="50">
                         <span id="cast-volume-value">50</span>
                     </label>
+                    <button id="cast-refresh-btn" type="button" title="Force a fresh SSDP discovery pass">Refresh</button>
                     <button id="cast-btn" type="button">Cast</button>
                     <span id="cast-last-seen" class="muted"></span>
                     <p class="error" id="cast-error"></p>
+                    <p id="cast-hint" class="muted small" style="display:none;"></p>
                 </div>
             </div>
         </section>
@@ -147,9 +149,30 @@
                     </div>
                     <div id="playback-meta" class="meta" style="display:none;"></div>
                     <button id="playback-fullscreen-btn" class="back-btn" type="button" data-fullscreen="playback-wrap">Fullscreen</button>
+                    <button id="playback-cast-toggle" class="back-btn" type="button" title="Show cast panel" aria-pressed="false" aria-label="Toggle cast panel">Cast</button>
                     <button id="manage-playlist" class="back-btn" type="button">Manage playlist</button>
                 </div>
                 <div class="playback-list" id="playback-list"></div>
+            </div>
+            <div id="playback-cast" style="display:none;">
+                <h3>Cast to speaker</h3>
+                <p class="muted">Select a speaker, set the volume, then press Cast.</p>
+                <div class="settings-row">
+                    <label>Speaker
+                        <select id="playback-cast-speaker" disabled>
+                            <option value="">Loading speakers…</option>
+                        </select>
+                    </label>
+                    <label>Volume
+                        <input id="playback-cast-volume" type="range" min="0" max="100" value="50">
+                        <span id="playback-cast-volume-value">50</span>
+                    </label>
+                    <button id="playback-cast-btn" type="button">Cast</button>
+                    <button id="playback-cast-refresh-btn" type="button" title="Force a fresh SSDP discovery pass">Refresh</button>
+                    <span id="playback-cast-last-seen" class="muted"></span>
+                    <p class="error" id="playback-cast-error"></p>
+                    <p id="playback-cast-hint" class="muted small" style="display:none;"></p>
+                </div>
             </div>
             <div id="playback-manage" style="display:none;">
                 <h3>Manage playlist</h3>

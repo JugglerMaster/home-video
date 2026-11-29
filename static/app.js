@@ -698,15 +698,40 @@ function loadVideo(id) {
 // UPnP/Sonos casting (Phase 2)
 // ---------------------------------------------------------------------------
 
+// The currently-castable video, in either the video view or the playback view.
+function castableVideoId() {
+    const castView = document.getElementById("playback-cast");
+    if (castView && currentPlaylist && currentPlaylist.items) {
+        const activeItem = document.querySelector(".playback-item.active");
+        if (activeItem) {
+            const id = parseInt(activeItem.dataset.id, 10);
+            const item = currentPlaylist.items.find(function (x) { return x.video_id === id; });
+            if (item) return item.video_id;
+        }
+    }
+    if (currentVideo) return currentVideo.id;
+    return null;
+}
+
 // Load the list of discovered UPnP renderers and populate the speaker select.
 function loadSpeakers() {
     fetchJson("/api/speakers").then(function (j) {
         speakers = j.speakers || [];
-        const el = document.getElementById("cast-speaker");
+        renderSpeakerLists();
+    }).catch(function () {
+        speakers = [];
+        renderSpeakerLists();
+    });
+}
+
+// Populate every cast panel's speaker select.
+function renderSpeakerLists() {
+    ["cast-speaker", "playback-cast-speaker"].forEach(function (id) {
+        const el = document.getElementById(id);
+        if (!el) return;
         if (speakers.length === 0) {
             el.innerHTML = '<option value="">No speakers found</option>';
             el.disabled = false;
-            updateCastSection();
             return;
         }
         el.innerHTML = speakers.map(function (s) {
@@ -714,48 +739,65 @@ function loadSpeakers() {
             return '<option value="' + esc(s.id) + '">' + esc(s.name) + status + "</option>";
         }).join("");
         el.disabled = false;
-        updateCastSection();
-    }).catch(function () {
-        const el = document.getElementById("cast-speaker");
-        el.innerHTML = '<option value="">No speakers found</option>';
-        el.disabled = false;
-        updateCastSection();
     });
+    updateCastSection();
 }
 
-// Show a short "last seen" line for the selected speaker.
+// Show/hide both cast panels and refresh the last-seen/btn state.
 function updateCastSection() {
-    const cast = document.getElementById("video-cast");
-    const toggle = document.getElementById("cast-toggle-btn");
-    const btn = document.getElementById("cast-btn");
-    const seenEl = document.getElementById("cast-last-seen");
-    if (!cast) return;
-    const canCast = session.authenticated && !!currentVideo;
-    if (toggle) {
-        toggle.style.display = canCast ? "" : "none";
-        toggle.classList.toggle("active", !!(canCast && castPanelOpen));
-        toggle.setAttribute("aria-pressed", String(!!(canCast && castPanelOpen)));
-    }
-    const showPanel = canCast && castPanelOpen;
-    if (!showPanel) {
-        cast.style.display = "none";
-        if (btn) btn.disabled = false;
-        if (seenEl) seenEl.textContent = "";
-        return;
-    }
-    cast.style.display = "block";
-    if (seenEl) {
-        const id = document.getElementById("cast-speaker").value;
+    ["video-cast", "playback-cast"].forEach(function (castId) {
+        const cast = document.getElementById(castId);
+        if (!cast) return;
+        const isVideo = castId === "video-cast";
+        const toggleId = isVideo ? "cast-toggle-btn" : "playback-cast-toggle";
+        const btnId = isVideo ? "cast-btn" : "playback-cast-btn";
+        const seenId = isVideo ? "cast-last-seen" : "playback-cast-last-seen";
+        const speakerId = isVideo ? "cast-speaker" : "playback-cast-speaker";
+        const hintId = isVideo ? "cast-hint" : "playback-cast-hint";
+        const toggle = document.getElementById(toggleId);
+        const btn = document.getElementById(btnId);
+        const seenEl = document.getElementById(seenId);
+        const hintEl = document.getElementById(hintId);
+        const canCast = session.authenticated && !!castableVideoId();
+        if (toggle) {
+            toggle.style.display = canCast ? "" : "none";
+            const open = !!(canCast && castPanelOpen);
+            toggle.classList.toggle("active", open);
+            toggle.setAttribute("aria-pressed", String(open));
+        }
+        const showPanel = canCast && castPanelOpen;
+        if (!showPanel) {
+            cast.style.display = "none";
+            if (btn) btn.disabled = false;
+            if (seenEl) seenEl.textContent = "";
+            if (hintEl) hintEl.style.display = "none";
+            return;
+        }
+        cast.style.display = "block";
+        const el = document.getElementById(speakerId);
+        const id = el ? el.value : "";
         const s = speakers.find(function (x) { return x.id === id; });
-        seenEl.textContent = s
-            ? "Last seen: " + ago(s.last_seen) + (s.online ? " — online" : " — offline")
-            : "";
-    }
-    if (btn) {
-        const id = document.getElementById("cast-speaker").value;
-        const s = speakers.find(function (x) { return x.id === id; });
-        btn.disabled = !s || !s.online;
-    }
+        if (seenEl) {
+            seenEl.textContent = s
+                ? "Last seen: " + ago(s.last_seen) + (s.online ? " — online" : " — offline")
+                : "";
+        }
+        if (btn) btn.disabled = !s || !s.online;
+        if (hintEl) {
+            if (speakers.length === 0) {
+                hintEl.textContent = "No speakers found — check that UPnP is enabled in Admin and the speakers are on the same LAN, then press Refresh.";
+                hintEl.style.display = "";
+            } else if (!s) {
+                hintEl.textContent = "Select a speaker.";
+                hintEl.style.display = "";
+            } else if (!s.online) {
+                hintEl.textContent = "Selected speaker is offline.";
+                hintEl.style.display = "";
+            } else {
+                hintEl.style.display = "none";
+            }
+        }
+    });
 }
 
 function ago(epochSeconds) {
@@ -772,23 +814,27 @@ function updateCastVolumeDisplay() {
 }
 
 // Cast the current video's pre-baked audio to the selected speaker.
-function castToSpeaker() {
-    const speakerId = document.getElementById("cast-speaker").value;
+function castToSpeaker(prefix) {
+    const isVideo = prefix === "video";
+    const speakerEl = document.getElementById(isVideo ? "cast-speaker" : "playback-cast-speaker");
+    const btnId = isVideo ? "cast-btn" : "playback-cast-btn";
+    const errorId = isVideo ? "cast-error" : "playback-cast-error";
+    const vidId = castableVideoId();
+    const speakerId = speakerEl ? speakerEl.value : "";
+    const errorEl = document.getElementById(errorId);
+    const btn = document.getElementById(btnId);
     if (!speakerId) {
-        document.getElementById("cast-error").textContent = "Select a speaker.";
+        if (errorEl) errorEl.textContent = "Select a speaker.";
         return;
     }
-    if (!currentVideo) {
-        document.getElementById("cast-error").textContent = "No video selected.";
+    if (!vidId) {
+        if (errorEl) errorEl.textContent = "No video selected.";
         return;
     }
-    const errorEl = document.getElementById("cast-error");
-    const btn = document.getElementById("cast-btn");
-    const oldText = btn.textContent;
-    btn.textContent = "Casting…";
-    btn.disabled = true;
-    errorEl.textContent = "";
-    fetch("/api/cast/" + encodeURIComponent(currentVideo.id) + "/" + encodeURIComponent(speakerId), {
+    const oldText = btn ? btn.textContent : "";
+    if (btn) { btn.textContent = "Casting…"; btn.disabled = true; }
+    if (errorEl) errorEl.textContent = "";
+    fetch("/api/cast/" + encodeURIComponent(vidId) + "/" + encodeURIComponent(speakerId), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ volume: castVolume })
@@ -800,14 +846,29 @@ function castToSpeaker() {
         }
         return r.json();
     }).then(function () {
-        errorEl.textContent = "Casting to speaker.";
-        errorEl.className = "success";
+        if (errorEl) { errorEl.textContent = "Casting to speaker."; errorEl.className = "success"; }
     }).catch(function (e) {
-        errorEl.textContent = e.message;
-        errorEl.className = "error";
+        if (errorEl) { errorEl.textContent = e.message; errorEl.className = "error"; }
     }).finally(function () {
-        btn.textContent = oldText;
+        if (btn) btn.textContent = oldText;
         updateCastSection();
+    });
+}
+
+// Force a fresh SSDP discovery pass via the server and refresh the lists.
+function refreshSpeakers() {
+    fetch("/api/speakers/refresh", { method: "POST" }).then(function (r) {
+        if (r.status === 401) {
+            document.getElementById("cast-error").textContent = "Casting requires admin login — log in first.";
+            return;
+        }
+        return r.json();
+    }).then(function (j) {
+        if (!j || !j.speakers) return;
+        speakers = j.speakers || [];
+        renderSpeakerLists();
+    }).catch(function () {
+        loadSpeakers();
     });
 }
 
@@ -1368,15 +1429,35 @@ function init() {
     document.getElementById("cast-speaker").addEventListener("change", function () {
         updateCastSection();
     });
+    document.getElementById("playback-cast-speaker").addEventListener("change", function () {
+        updateCastSection();
+    });
     document.getElementById("cast-volume").addEventListener("input", function () {
         castVolume = parseInt(this.value, 10);
         updateCastVolumeDisplay();
     });
-    document.getElementById("cast-btn").addEventListener("click", castToSpeaker);
+    document.getElementById("playback-cast-volume").addEventListener("input", function () {
+        castVolume = parseInt(this.value, 10);
+        updateCastVolumeDisplay();
+        const pw = document.getElementById("playback-cast-volume-value");
+        if (pw) pw.textContent = castVolume;
+    });
+    document.getElementById("cast-btn").addEventListener("click", function () { castToSpeaker("video"); });
+    document.getElementById("playback-cast-btn").addEventListener("click", function () { castToSpeaker("playback"); });
+    document.getElementById("cast-refresh-btn").addEventListener("click", refreshSpeakers);
+    document.getElementById("playback-cast-refresh-btn").addEventListener("click", refreshSpeakers);
     const toggleCast = document.getElementById("cast-toggle-btn");
     if (toggleCast) {
         toggleCast.addEventListener("click", function () {
-            if (!session.authenticated || !currentVideo) return;
+            if (!session.authenticated || !castableVideoId()) return;
+            castPanelOpen = !castPanelOpen;
+            updateCastSection();
+        });
+    }
+    const pbCastToggle = document.getElementById("playback-cast-toggle");
+    if (pbCastToggle) {
+        pbCastToggle.addEventListener("click", function () {
+            if (!session.authenticated || !castableVideoId()) return;
             castPanelOpen = !castPanelOpen;
             updateCastSection();
         });

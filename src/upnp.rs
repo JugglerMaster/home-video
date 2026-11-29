@@ -236,14 +236,18 @@ fn parse_description(xml: &str, usn: String) -> Result<Speaker> {
 
 /// Do a single SSDP discovery pass, upserting any renderer into `store`.
 pub async fn discover_once(client: &Client, store: &SpeakerStore) {
-    if let Ok(responses) = msearch(Duration::from_secs(3)).await {
-        for (usn, location) in responses {
+    match msearch(Duration::from_secs(3)).await {
+        Ok(responses) => {
+            println!("[upnp] discovery: {} SSDP response(s)", responses.len());
+            for (usn, location) in responses {
             if let Ok(desc) = fetch_description(client, &location).await {
                 if let Ok(speaker) = parse_description(&desc, usn) {
                     store.upsert(speaker);
                 }
             }
+            }
         }
+        Err(e) => println!("[upnp] discovery msearch failed: {e}"),
     }
 }
 
