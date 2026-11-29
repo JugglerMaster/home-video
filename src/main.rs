@@ -5,6 +5,7 @@ mod config;
 mod db;
 mod hls;
 mod import;
+mod queue;
 mod ingest;
 mod server;
 mod upnp;

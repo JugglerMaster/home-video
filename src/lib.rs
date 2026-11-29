@@ -6,5 +6,6 @@ pub mod db;
 pub mod hls;
 pub mod import;
 pub mod ingest;
+pub mod queue;
 pub mod server;
 pub mod upnp;

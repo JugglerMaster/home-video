@@ -142,6 +142,42 @@ h3 { margin-top: 1.5rem; }
 .queue-item-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .queue-item .sub { color: var(--muted); font-size: 0.8rem; }
 #queue-list { list-style: none; padding: 0; margin-top: 0.5rem; }
+
+/* Conversion Queue page (#12) */
+#conversion-queue-list { list-style: none; padding: 0; margin-top: 0.5rem; }
+.cq-item {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 0.6rem 0.8rem;
+    margin-bottom: 0.5rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+}
+.cq-title { font-weight: 600; font-size: 1rem; }
+.cq-status {
+    display: inline-block;
+    font-size: 0.72rem;
+    padding: 0.2rem 0.5rem;
+    border-radius: 999px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    align-self: flex-start;
+}
+.cq-inflight { background: #e0f0ff; color: #1d5fa3; }
+.cq-done { background: #d8f5d8; color: #1d6b1d; }
+.cq-failed { background: #ffd8d8; color: #9b1216; }
+.cq-progress {
+    font-family: monospace;
+    font-size: 0.75rem;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+}
+#tab-queue .placeholder { margin-top: 0.5rem; }
 .card-checkbox-label {
     display: inline-block;
     margin-bottom: 0.3rem;

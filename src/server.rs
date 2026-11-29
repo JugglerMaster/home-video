@@ -34,6 +34,7 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::ingest;
 use crate::import;
+use crate::queue;
 use crate::upnp;
 
 const STATIC_DIR: &str = "./static";
@@ -58,6 +59,7 @@ pub struct AppState {
     pub sessions: Arc<Mutex<HashSet<String>>>,
     pub db: Arc<Mutex<Option<Db>>>,
     pub conversions: Arc<Mutex<Vec<ConversionItem>>>,
+    pub queue: Arc<Mutex<queue::Store>>,
     pub speakers: Arc<upnp::SpeakerStore>,
 }
 
@@ -70,6 +72,7 @@ impl AppState {
             sessions: Arc::new(Mutex::new(HashSet::new())),
             db: Arc::new(Mutex::new(db)),
             conversions: Arc::new(Mutex::new(Vec::new())),
+            queue: Arc::new(Mutex::new(queue::Store::new())),
             speakers: Arc::new(upnp::SpeakerStore::new()),
         }
     }
@@ -705,6 +708,57 @@ struct ImportRequest {
     pub url: String,
 }
 
+/// GET /api/queue/jobs → list the in-memory YouTube import job queue.
+/// Public (shows status/progress only — no secrets).
+async fn list_import_jobs(
+    State(state): State<AppState>,
+) -> Response {
+    let queue = state.queue.lock().unwrap();
+    let jobs: Vec<serde_json::Value> = queue
+        .list()
+        .iter()
+        .map(|j| {
+            serde_json::json!({
+                "id": j.id,
+                "title": j.title,
+                "url": j.url,
+                "status": j.status.label(),
+                "progress_text": j.progress_text,
+                "error": j.error,
+                "video_id": j.video_id,
+                "created_at": j.created_at,
+                "updated_at": j.updated_at,
+            })
+        })
+        .collect();
+    json_response(StatusCode::OK, json!({"jobs": jobs}))
+}
+
+/// POST /api/queue/jobs/:id/retry → retry a failed import job. Admin-only.
+async fn retry_import_job(
+    State(state): State<AppState>,
+    PathExtract(id): PathExtract<u64>,
+    req: Request<Body>,
+) -> Response {
+    if !is_authenticated(&state, &req) {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
+    }
+    match import::retry(&state, id).await {
+        Ok(()) => {
+            let queue = state.queue.lock().unwrap();
+            let job = queue.get(id);
+            json_response(
+                StatusCode::OK,
+                json!({"ok": true, "job": job}),
+            )
+        }
+        Err(e) => json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error": e.to_string()}),
+        ),
+    }
+}
+
 /// POST /api/import → import a YouTube URL (single video or playlist).
 /// Admin-only.
 async fn import_post(State(state): State<AppState>, req: Request<Body>) -> Response {
@@ -725,8 +779,8 @@ async fn import_post(State(state): State<AppState>, req: Request<Body>) -> Respo
         Ok(result) => json_response(
             StatusCode::OK,
             json!({
-                "ingested": result.ingested,
-                "playlist_id": result.playlist_id,
+                "jobs": result.jobs,
+                "expected": result.expected,
                 "playlist_title": result.playlist_title,
             }),
         ),
@@ -1565,6 +1619,8 @@ fn build_router(state: AppState) -> Router {
             post(add_playlist_item).delete(remove_playlist_item),
         )
         .route("/api/queue", get(list_queue).post(add_to_queue))
+        .route("/api/queue/jobs", get(list_import_jobs))
+        .route("/api/queue/jobs/:id/retry", post(retry_import_job))
         .route(
             "/api/queue/:id",
             delete(remove_from_queue),

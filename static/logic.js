@@ -3,7 +3,7 @@
 // browser and module.exports in Node.
 
 const DETAIL_HOME = { video: "library", playback: "playlist" };
-const VALID_TABS = ["library", "playlist", "admin"];
+const VALID_TABS = ["library", "queue", "playlist", "admin"];
 
 // Return the valid tab/section name for a saved value, falling back to "library".
 function restoreSavedTab(saved) {

@@ -310,7 +310,13 @@ pub fn thumbnail(src: &Path, out: &Path) -> Result<()> {
 /// configured quality (if `convert_all` is on). If `convert_all` is off and
 /// the source codec is not playback-supported, return an error so the video
 /// is flagged unplayable. Writes playlist.m3u8 + seg_*.ts into out_dir.
-pub fn hls(src: &Path, out_dir: &Path, codec: &str, settings: &ConvertSettings) -> Result<()> {
+pub fn hls(
+    src: &Path,
+    out_dir: &Path,
+    codec: &str,
+    settings: &ConvertSettings,
+    on_progress: Option<std::sync::Arc<std::sync::Mutex<String>>>,
+) -> Result<()> {
     fs::create_dir_all(out_dir)?;
     let src_str = src.display().to_string();
     let mut args: Vec<String> = vec!["-y".into(), "-i".into(), src_str];
@@ -344,22 +350,48 @@ pub fn hls(src: &Path, out_dir: &Path, codec: &str, settings: &ConvertSettings) 
         .iter()
         .map(|s| s.to_string()),
     );
-    let output = std::process::Command::new("ffmpeg")
+    // Stream stderr so we can report real progress. ffmpeg writes progress
+    // lines (e.g. "frame=... time=00:01:23.45 bitrate=...") to stderr; the
+    // playlist is written to the current directory regardless.
+    let mut child = std::process::Command::new("ffmpeg")
         .current_dir(out_dir)
         .args(&args)
-        .output()
+        .stderr(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
         .context("ffmpeg hls")?;
-    if !output.status.success() {
-        return Err(anyhow::anyhow!(
-            "hls failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
+    let stderr = child.stderr.take().unwrap();
+    let progress_sink = on_progress.clone();
+    // Read stderr in a dedicated thread so the child can progress while we
+    // wait for it to exit.
+    let reader = std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let reader = BufReader::new(stderr);
+        for line in reader.lines() {
+            let line = line.unwrap_or_default();
+            // Send the whole line to the sink — the caller renders it verbatim.
+            if let Some(sink) = progress_sink.as_ref() {
+                let mut guard = sink.lock().unwrap();
+                *guard = line;
+            }
+        }
+    });
+    let status = child.wait().context("ffmpeg hls")?;
+    let _ = reader.join();
+    if !status.success() {
+        return Err(anyhow::anyhow!("hls failed"));
     }
     Ok(())
 }
 
+
 /// Ingest a single video file into the app.
-pub async fn ingest(state: &AppState, path: &Path, title: Option<&str>) -> Result<Option<u64>> {
+pub async fn ingest(
+    state: &AppState,
+    path: &Path,
+    title: Option<&str>,
+    on_progress: Option<std::sync::Arc<std::sync::Mutex<String>>>,
+) -> Result<Option<u64>> {
     let fp = fingerprint(path)?;
 
     // Prefer an explicit title (e.g. from yt-dlp metadata); fall back to the
@@ -466,7 +498,13 @@ pub async fn ingest(state: &AppState, path: &Path, title: Option<&str>) -> Resul
     };
 
     let hls_future = tokio::task::spawn_blocking(move || {
-        hls(&src_owned, &hls_dir_id_owned, &codec_owned, &convert_owned)
+        hls(
+            &src_owned,
+            &hls_dir_id_owned,
+            &codec_owned,
+            &convert_owned,
+            on_progress,
+        )
     });
     let audio_future = tokio::task::spawn_blocking(move || {
         bake_audio_file(&audio_src_owned, &audio_dir_id_owned, audio_video_id)
@@ -534,7 +572,7 @@ pub async fn scan(state: &AppState) -> Result<usize> {
     let files = scan_video_files(&dirs);
     let mut ingested = 0;
     for f in files {
-        match ingest(state, &f, None).await {
+        match ingest(state, &f, None, None).await {
             Ok(Some(_)) => ingested += 1,
             Ok(None) => {}
             Err(e) => eprintln!("scan ingest error for {:?}: {e}", f),

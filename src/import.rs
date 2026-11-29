@@ -1,28 +1,34 @@
 // YouTube import (S3).
 //
 // Runs yt-dlp to download a single video or playlist to a subdirectory of
-// `youtube_download_dir`, then hands each file to the Phase 2 ingest pipeline.
-// For playlists, a matching app playlist is auto-created (named after the
-// playlist) and the imported videos are added to it.
+// `youtube_download_dir`, then hands each file to the ingest pipeline. The
+// import runs as a background job: yt-dlp is streamed (percent downloaded is
+// reported) and ffmpeg is streamed (percent converted is reported), so the
+// Conversion Queue page can show live progress per video. The source file is
+// deleted once the video has been fully converted.
 //
 // The user pastes a link (mobile or desktop); yt-dlp parses both natively,
 // so the URL is passed through unchanged.
 
 use crate::ingest::ingest;
+use crate::queue::{Job, JobStatus, Store};
 use crate::server::AppState;
 use anyhow::{Context, Result};
+use std::path::Path;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 use tokio::task::spawn_blocking;
 
-
-/// The result of a yt-dlp import.
-#[derive(Debug)]
+/// The result of a yt-dlp import (sent back to the caller immediately — the
+/// actual download and conversion happen in a background task).
+#[derive(Debug, Clone)]
 pub struct ImportResult {
-    /// Number of videos ingested.
-    pub ingested: usize,
-    /// The playlist id, if a playlist was imported (and a playlist created).
-    pub playlist_id: Option<u64>,
-    /// The playlist title (if a playlist).
+    /// Job ids created for this import.
+    pub jobs: Vec<u64>,
+    /// Expected number of videos to ingest.
+    pub expected: usize,
+    /// The playlist title, if this was a playlist import.
     pub playlist_title: Option<String>,
 }
 
@@ -35,17 +41,16 @@ const VIDEO_EXTS: [&str; 6] = ["mp4", "mkv", "webm", "mov", "flv", "avi"];
 /// entry, each carrying `playlist_title`) for a playlist.
 async fn yt_dump_json(url: &str) -> Result<serde_json::Value> {
     let url = url.to_string();
-    let out = match spawn_blocking(move || -> anyhow::Result<std::process::Output> {
+    let out = spawn_blocking(move || -> anyhow::Result<std::process::Output> {
         std::process::Command::new("yt-dlp")
             .arg("--dump-json")
             .arg(&url)
             .output()
             .context("run yt-dlp --dump-json")
     })
-    .await {
-        Ok(inner) => inner?,
-        Err(e) => return Err(anyhow::anyhow!("yt-dlp spawn: {e}")),
-    };
+    .await
+    .map_err(|e| anyhow::anyhow!("yt-dlp spawn: {e}"))?;
+    let out = out?;
     if !out.status.success() {
         return Err(anyhow::anyhow!(
             "yt-dlp --dump-json failed: {}",
@@ -57,14 +62,23 @@ async fn yt_dump_json(url: &str) -> Result<serde_json::Value> {
         .with_context(|| format!("parse yt-dlp JSON: {json}"))
 }
 
-/// Download a single video or playlist to `dir`, using the video id as the
-/// filename base (`{dir}/{id}.{ext}`). Returns the list of downloaded video
-/// files.
-async fn yt_download(url: &str, dir: &PathBuf) -> Result<Vec<PathBuf>> {
+/// Download a single video to `dir`, using the video id as the filename base
+/// (`{dir}/{id}.{ext}`). Streams the yt-dlp progress lines — each line is fed
+/// into the shared queue store (progress_text on the job with `job_id`).
+/// Returns the downloaded file path.
+async fn yt_download_file(
+    url: &str,
+    dir: &Path,
+    job_id: u64,
+    queue_store: Arc<Mutex<Store>>,
+) -> Result<PathBuf> {
     let url = url.to_string();
-    let dir_clone = dir.clone();
-    let out = match spawn_blocking(move || -> anyhow::Result<std::process::Output> {
-        std::process::Command::new("yt-dlp")
+    let dir_clone = dir.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let tx_clone = tx;
+
+    let out = spawn_blocking(move || -> anyhow::Result<std::process::Output> {
+        let mut child = std::process::Command::new("yt-dlp")
             // Prefer a single mp4 file (best video + best audio merged);
             // fall back to best single-file mp4, then best single-file format.
             .arg("-f")
@@ -74,36 +88,84 @@ async fn yt_download(url: &str, dir: &PathBuf) -> Result<Vec<PathBuf>> {
             .arg("-o")
             .arg(format!("{}/%(id)s.%(ext)s", dir_clone.display()))
             .arg(&url)
-            .output()
-            .context("run yt-dlp download")
+            .stderr(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .context("run yt-dlp download")?;
+        let stderr = child.stderr.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let tx_clone2 = tx_clone;
+        let reader = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let s = BufReader::new(stderr);
+            for line in s.lines() {
+                let line = line.unwrap_or_default();
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let _ = tx_clone2.send(line);
+            }
+            let o = BufReader::new(stdout);
+            for line in o.lines() {
+                let line = line.unwrap_or_default();
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let _ = tx_clone2.send(line);
+            }
+        });
+        let status = child.wait().context("yt-dlp download")?;
+        let _ = reader.join();
+        Ok(std::process::Output {
+            status,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
     })
-    .await {
-        Ok(inner) => inner?,
-        Err(e) => return Err(anyhow::anyhow!("yt-dlp spawn: {e}")),
-    };
-    if !out.status.success() {
-        return Err(anyhow::anyhow!(
-            "yt-dlp download failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
+    .await
+    .map_err(|e| anyhow::anyhow!("yt-dlp spawn: {e}"))?;
+    let out = out?;
+
+    // Drain the progress channel — every line is fed into the job's
+    // progress_text.
+    while let Ok(line) = rx.try_recv() {
+        let mut queue = queue_store.lock().unwrap();
+        let _ = queue.update(job_id, |j| j.progress_text = Some(line));
     }
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_file() {
-            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                let ext_lower = ext.to_lowercase();
-                if VIDEO_EXTS.iter().any(|e| *e == ext_lower) {
-                    files.push(path);
+
+    if !out.status.success() {
+        return Err(anyhow::anyhow!("yt-dlp download failed"));
+    }
+
+    // Find the downloaded file.
+    let files = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let p = e.path();
+            if p.is_file() {
+                let ext = p.extension()?.to_str()?.to_lowercase();
+                if VIDEO_EXTS.iter().any(|x| *x == ext) {
+                    return Some(p);
                 }
             }
-        }
+            None
+        })
+        .collect::<Vec<PathBuf>>();
+    if files.is_empty() {
+        return Err(anyhow::anyhow!("yt-dlp downloaded no video files"));
     }
-    Ok(files)
+    Ok(files.into_iter().next().unwrap())
 }
 
-/// Import a YouTube URL (single video or playlist).
+/// Per-video metadata for the import.
+#[derive(Clone)]
+struct VideoEntry {
+    url: String,
+    title: String,
+}
+
+/// Import a YouTube URL (single video or playlist). Spawns a background task
+/// and returns the job ids immediately.
 pub async fn import(state: &AppState, url: &str) -> Result<ImportResult> {
     // Ensure the download dir exists.
     let youtube_download_dir = {
@@ -116,122 +178,346 @@ pub async fn import(state: &AppState, url: &str) -> Result<ImportResult> {
     let download_root = PathBuf::from(&youtube_download_dir);
     std::fs::create_dir_all(&download_root).context("create youtube_download_dir")?;
 
-    // Metadata: determines playlist-ness and the playlist title.
+    // Metadata: determines playlist-ness, per-video title, per-video URL.
     let metadata = yt_dump_json(url).await?;
     let is_playlist = metadata.is_array();
-    let playlist_title = if is_playlist {
-        Some(
-            metadata[0]
-                .get("playlist_title")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "YouTube Playlist".to_string()),
-        )
-    } else {
-        None
-    };
 
-    // Per-video title(s) from the metadata, so imported videos are labelled
-    // by their real YouTube title rather than the file stem (video id).
-    // Single video: one title. Playlist: a map of video id -> title (files are
-    // named {id}.{ext}, so we match on the id).
-    let video_title: Option<String> = if !is_playlist {
+    let playlist_title = if is_playlist {
         metadata
-            .get("title")
-            .and_then(|v| v.as_str())
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.get("playlist_title").and_then(|t| t.as_str()))
             .map(|s| s.to_string())
     } else {
         None
     };
-    let playlist_video_titles: Vec<(String, String)> = if is_playlist {
-        if let Some(arr) = metadata.as_array() {
-            arr
-                .iter()
-                .filter_map(|v| {
-                    let id = v
-                        .get("id")
-                        .and_then(|t| t.as_str())
-                        .map(|s| s.to_string())?
-                    ;
-                    let title = v
-                        .get("title")
-                        .and_then(|t| t.as_str())
-                        .map(|s| s.to_string())
-                        .unwrap_or_default();
-                    Some((id, title))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
 
-    // A per-import subdirectory (timestamped) so downloaded files are easy to
-    // find and don't collide across imports.
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let mut entries: Vec<VideoEntry> = Vec::new();
+    if !is_playlist {
+        let title = metadata
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "Untitled".to_string());
+        // id is not needed for a single-video import (the URL already implies it).
+        let video_url = metadata
+            .get("webpage_url")
+            .and_then(|v| v.as_str())
+            .or_else(|| metadata.get("url").and_then(|v| v.as_str()))
+            .unwrap_or(url)
+            .to_string();
+        entries.push(VideoEntry { url: video_url, title });
+    } else if let Some(arr) = metadata.as_array() {
+        for v in arr {
+            let id = v
+                .get("id")
+                .and_then(|t| t.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let title = v
+                .get("title")
+                .and_then(|t| t.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "Untitled".to_string());
+            let video_url = if id.is_empty() {
+                url.to_string()
+            } else {
+                format!("https://www.youtube.com/watch?v={id}")
+            };
+            entries.push(VideoEntry { url: video_url, title });
+        }
+    }
+
+    // Bail out with a proper error if nothing came back from yt-dlp.
+    if entries.is_empty() {
+        return Err(anyhow::anyhow!("yt-dlp returned no videos"));
+    }
+
+    // A per-import subdirectory so downloaded files don't collide across imports.
+    let ts = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let subdir = download_root.join(format!("import_{ts}"));
     std::fs::create_dir_all(&subdir).context("create import subdir")?;
 
-    // Download.
-    let files = yt_download(url, &subdir).await?;
-    if files.is_empty() {
-        return Err(anyhow::anyhow!("yt-dlp downloaded no video files"));
-    }
-
-    // Ingest each file via the Phase 2 pipeline.
-    let mut ingested = 0;
-    let mut imported_ids: Vec<u64> = Vec::new();
-    for f in &files {
-        let file_id = f
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        let title = if is_playlist {
-            playlist_video_titles
-                .iter()
-                .find(|(id, _)| *id == file_id)
-                .map(|(_, t)| t.as_str())
-        } else {
-            video_title.as_deref()
-        };
-        match ingest(state, f, title).await {
-            Ok(Some(id)) => {
-                ingested += 1;
-                imported_ids.push(id);
-            }
-            Ok(None) => {}
-            Err(e) => eprintln!("import ingest error for {:?}: {e}", f),
+    // Create jobs.
+    let now = format!(
+        "{}.0",
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    );
+    let mut job_ids: Vec<u64> = Vec::new();
+    {
+        let mut queue = state.queue.lock().unwrap();
+        for entry in entries.iter() {
+            let job = Job {
+                id: 0, // assigned by Store::add
+                title: entry.title.clone(),
+                url: entry.url.clone(),
+                source_path: None,
+                video_id: None,
+                status: JobStatus::Downloading,
+                progress_text: None,
+                error: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            };
+            let id = queue.add(job);
+            job_ids.push(id);
         }
     }
 
-    // If it was a playlist, auto-create a matching app playlist and add the
-    // imported videos to it.
-    let playlist_id = if is_playlist {
-        let title = playlist_title.clone().unwrap_or_else(|| "YouTube Playlist".to_string());
-        let db_guard = state.db.lock().unwrap();
-        match &*db_guard {
-            Some(db) => {
-                let pid = db.create_playlist(&title, "youtube", Some(url))?;
-                for (i, vid) in imported_ids.iter().enumerate() {
-                    db.add_playlist_item(pid, *vid, i as i64)?;
+    // Spawn the background task — download each video, then ingest it, then
+    // delete the source file.
+    let state_bg = state.clone();
+    let download_dir_bg = subdir.clone();
+    let entries_bg = entries.clone();
+    let job_ids_bg = job_ids.clone();
+    let playlist_bg = is_playlist;
+    let playlist_title_bg = playlist_title.clone();
+    let url_bg = url.to_string();
+
+    tokio::spawn(async move {
+        // Track ingested video ids so the playlist can be created afterwards.
+        let mut ingested_ids: Vec<u64> = Vec::new();
+
+        for (i, entry) in entries_bg.iter().enumerate() {
+            let job_id = job_ids_bg[i];
+
+            // 1. Download — stream the whole yt-dlp line into progress_text.
+            let download_result: anyhow::Result<PathBuf> = async {
+                yt_download_file(
+                    &entry.url,
+                    &download_dir_bg,
+                    job_id,
+                    state_bg.queue.clone(),
+                )
+                .await
+            }
+            .await;
+
+            let source_path: PathBuf = match download_result {
+                Ok(p) => p,
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    eprintln!("import job {job_id}: download failed: {msg}");
+                    let mut queue = state_bg.queue.lock().unwrap();
+                    let _ = queue.update(job_id, |j| {
+                        j.status = JobStatus::Failed;
+                        j.error = Some(msg);
+                        j.progress_text = None;
+                    });
+                    continue;
                 }
-                Some(pid)
+            };
+
+            // 2. Mark Converting — the file is downloaded; begin the conversion.
+            {
+                let mut queue = state_bg.queue.lock().unwrap();
+                let _ = queue.update(job_id, |j| {
+                    j.source_path = Some(source_path.clone());
+                    j.status = JobStatus::Converting;
+                });
             }
-            None => return Err(anyhow::anyhow!("no db in state")),
+
+            // 3. Ingest — pass our progress sink into the pipeline.
+            let state_for_ingest = state_bg.clone();
+            let source_path_for_ingest = source_path.clone();
+            let title_for_ingest = entry.title.clone();
+            let sink_src = Arc::new(Mutex::new(String::new()));
+            let sink_for_ingest = sink_src.clone();
+            let ingest_result = ingest(
+                &state_for_ingest,
+                &source_path_for_ingest,
+                Some(title_for_ingest.as_str()),
+                Some(sink_for_ingest),
+            )
+            .await;
+
+            // Update the job with the latest line from the conversion.
+            let line = {
+                let sink = sink_src.lock().unwrap();
+                sink.clone()
+            };
+            match ingest_result {
+                Ok(Some(video_id)) => {
+                    // Success — delete the source file and finish the job.
+                    ingested_ids.push(video_id);
+                    let _ = std::fs::remove_file(source_path.as_path());
+                    let mut queue = state_bg.queue.lock().unwrap();
+                    let _ = queue.update(job_id, |j| {
+                        j.video_id = Some(video_id);
+                        j.status = JobStatus::Done;
+                        j.progress_text = if line.is_empty() { None } else { Some(line) };
+                    });
+                }
+                Ok(None) => {
+                    // Dedupe hit — video is already in the library.
+                    let _ = std::fs::remove_file(source_path.as_path());
+                    let mut queue = state_bg.queue.lock().unwrap();
+                    let _ = queue.update(job_id, |j| {
+                        j.status = JobStatus::Done;
+                        j.progress_text = None;
+                    });
+                }
+                Err(e) => {
+                    eprintln!("import job {job_id}: ingest failed: {e}");
+                    let msg = format!("{e:#}");
+                    let mut queue = state_bg.queue.lock().unwrap();
+                    let _ = queue.update(job_id, |j| {
+                        j.status = JobStatus::Failed;
+                        j.error = Some(msg);
+                        j.progress_text = if line.is_empty() { None } else { Some(line) };
+                    });
+                }
+            }
         }
-    } else {
-        None
-    };
+
+        // 4. Playlist auto-create — after every video has been processed.
+        //    Create the playlist AND add each ingested video to it in position order.
+        if playlist_bg && !ingested_ids.is_empty() {
+            let title = playlist_title_bg
+                .clone()
+                .unwrap_or_else(|| "YouTube Playlist".to_string());
+            let db_guard = state_bg.db.lock().unwrap();
+            if let Some(db) = db_guard.as_ref() {
+                if let Ok(playlist_id) = db.create_playlist(&title, "youtube", Some(url_bg.as_str())) {
+                    for (position, video_id) in ingested_ids.iter().enumerate() {
+                        let _ = db.add_playlist_item(playlist_id, *video_id, position as i64);
+                    }
+                }
+            }
+        }
+    });
 
     Ok(ImportResult {
-        ingested,
-        playlist_id,
+        jobs: job_ids,
+        expected: entries.len(),
         playlist_title,
     })
+}
+
+/// Re-run a failed job: retry the download (if the source file is missing) or
+/// the ingest (if the source file is still present).
+pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
+    let job = {
+        let queue = state.queue.lock().unwrap();
+        queue.get(job_id)
+    };
+    let Some(job) = job else {
+        return Err(anyhow::anyhow!("job {job_id} not found"));
+    };
+    if job.status != JobStatus::Failed {
+        return Err(anyhow::anyhow!("job {job_id} is not failed"));
+    }
+
+    let download_dir_root = {
+        let cfg = state.config.lock().unwrap();
+        match &*cfg {
+            Some(c) => PathBuf::from(&c.youtube_download_dir),
+            None => return Err(anyhow::anyhow!("not configured")),
+        }
+    };
+    let subdir = download_dir_root.join(format!("import_retry_{job_id}"));
+    std::fs::create_dir_all(&subdir).context("create retry subdir")?;
+
+    let video_url = if job.url.is_empty() {
+        return Err(anyhow::anyhow!("job {job_id} has no URL"));
+    } else {
+        job.url.clone()
+    };
+
+    // Use the existing source file if it is still present (a failed ingest
+    // leaves the source on disk). Otherwise download again.
+    let download_result: anyhow::Result<PathBuf> = async {
+        if let Some(existing) = job.source_path.as_ref() {
+            if existing.exists() {
+                Ok(existing.clone())
+            } else {
+                yt_download_file(&video_url, &subdir, job_id, state.queue.clone())
+                    .await
+            }
+        } else {
+            yt_download_file(&video_url, &subdir, job_id, state.queue.clone()).await
+        }
+    }
+    .await;
+    let source_path = match download_result {
+        Ok(p) => p,
+        Err(e) => {
+            let msg = format!("{e:#}");
+            eprintln!("retry job {job_id}: download failed: {msg}");
+            let mut queue = state.queue.lock().unwrap();
+            let _ = queue.update(job_id, |j| {
+                j.progress_text = None;
+                j.error = Some(msg.clone());
+            });
+            return Err(anyhow::anyhow!("{}", msg));
+        }
+    };
+
+    // Mark Converting and start the ingest.
+    {
+        let mut queue = state.queue.lock().unwrap();
+        let _ = queue.update(job_id, |j| {
+            j.source_path = Some(source_path.clone());
+            j.status = JobStatus::Converting;
+            j.progress_text = None;
+            j.error = None;
+        });
+    }
+    let sink_src = Arc::new(Mutex::new(String::new()));
+    let title = job.title.clone();
+    let state_for_ingest = state.clone();
+    let source_path_for_ingest = source_path.clone();
+    let sink_for_ingest = sink_src.clone();
+
+    let ingest_result = ingest(
+        &state_for_ingest,
+        &source_path_for_ingest,
+        Some(title.as_str()),
+        Some(sink_for_ingest),
+    )
+    .await;
+
+    let line = {
+        let sink = sink_src.lock().unwrap();
+        sink.clone()
+    };
+    match ingest_result {
+        Ok(Some(video_id)) => {
+            let _ = std::fs::remove_file(source_path.as_path());
+            let mut queue = state.queue.lock().unwrap();
+            let _ = queue.update(job_id, |j| {
+                j.video_id = Some(video_id);
+                j.status = JobStatus::Done;
+                j.error = None;
+                j.progress_text = if line.is_empty() { None } else { Some(line) };
+            });
+        }
+        Ok(None) => {
+            let _ = std::fs::remove_file(source_path.as_path());
+            let mut queue = state.queue.lock().unwrap();
+            let _ = queue.update(job_id, |j| {
+                j.status = JobStatus::Done;
+                j.error = None;
+                j.progress_text = None;
+            });
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let mut queue = state.queue.lock().unwrap();
+            let _ = queue.update(job_id, |j| {
+                j.status = JobStatus::Failed;
+                j.error = Some(msg.clone());
+                j.progress_text = if line.is_empty() { None } else { Some(line) };
+            });
+            return Err(anyhow::anyhow!("{}", msg));
+        }
+    }
+
+    Ok(())
 }

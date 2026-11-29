@@ -35,6 +35,7 @@ function activate(name) {
     } catch (e) {}
     if (name === "library") renderLibrary();
     if (name === "playlist") loadPlaylists();
+    if (name === "queue") loadConversionQueue();
     if (name === "admin") renderAdmin();
     updateDeleteButtons();
 }
@@ -252,6 +253,72 @@ function loadQueue() {
         renderQueue();
     }).catch(function () {});
 }
+
+// -------------------------------------------------------------------------------
+// YouTube import queue (Conversion Queue page)
+// -------------------------------------------------------------------------------
+
+function loadConversionQueue() {
+    fetchJson("/api/queue/jobs").then(function (j) {
+        const jobs = j.jobs || [];
+        renderConversionQueue(jobs);
+    }).catch(function () {
+        renderConversionQueue([]);
+    });
+}
+
+function renderConversionQueue(jobs) {
+    const list = document.getElementById("conversion-queue-list");
+    const empty = document.getElementById("queue-empty");
+    if (!list || !empty) return;
+    if (jobs.length === 0) {
+        empty.style.display = "";
+        list.innerHTML = "";
+        return;
+    }
+    empty.style.display = "none";
+    list.innerHTML = jobs.map(function (j) {
+        const status = j.status || "unknown";
+        const isFailed = status.toLowerCase().includes("failed");
+        const isDone = status.toLowerCase().includes("done");
+        const prog = j.progress_text
+            ? esc(j.progress_text)
+            : (isFailed ? esc(j.error || "failed") : "");
+        const retryBtn = isFailed
+            ? " <button class='small-btn' data-retry-job='" + j.id + "'>Retry</button>"
+            : "";
+        return "<li class='cq-item' data-job-id='" + j.id + "'>" +
+            "<span class='cq-title'>" + esc(j.title) + "</span>" +
+            "<span class='cq-status cq-" + (isDone ? "done" : (isFailed ? "failed" : "inflight")) + "'>" + esc(status) + "</span>" +
+            (prog ? "<div class='cq-progress'>" + prog + "</div>" : "") +
+            retryBtn +
+        "</li>";
+    }).join("");
+    list.querySelectorAll("[data-retry-job]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            const id = parseInt(btn.dataset.retryJob);
+            btn.disabled = true;
+            fetch("/api/queue/jobs/" + id + "/retry", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: "{}"
+            }).then(function () {
+                loadConversionQueue();
+            }).catch(function () {
+                btn.disabled = false;
+            });
+        });
+    });
+}
+
+// Auto-refresh the queue while it has active jobs — re-fetch every 4s while
+// at least one job is in-flight.
+setInterval(function () {
+    const active = document.querySelectorAll("#conversion-queue-list li");
+    if (active.length > 0) {
+        loadConversionQueue();
+    }
+}, 4000);
 
 function renderQueue() {
     const section = document.getElementById("queue-section");
@@ -995,11 +1062,13 @@ function init() {
             }
             return r.json();
         }).then(function (j) {
-            const n = j.ingested || 0;
-            msgEl.textContent = n > 0 ? "Imported " + n + " video(s)." : "No new videos (already in library?).";
+            const n = (j.jobs || []).length;
+            msgEl.textContent = n > 0 ? "Queued " + n + " video(s) for conversion." : "No videos returned.";
             msgEl.className = "success";
             document.getElementById("youtube-url").value = "";
             renderLibrary();
+            // Jump to the Conversion Queue to watch the import progress live.
+            activate("queue");
         }).catch(function (e) {
             msgEl.textContent = e.message;
             msgEl.className = "error";
