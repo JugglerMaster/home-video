@@ -1,5 +1,6 @@
 mod audio_bake;
 mod auth;
+mod cancel;
 mod cleanup;
 mod config;
 mod db;

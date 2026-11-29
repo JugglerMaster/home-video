@@ -550,7 +550,7 @@ async fn delete_video(
 
 /// POST /api/videos/:id/retry-conversion → re-run the HLS conversion for an
 /// existing video from its source file. Admin-only. Starts the conversion
-/// in the background — the video appears in the /api/conversions in-flight
+/// in the background - the video appears in the /api/conversions in-flight
 /// queue and disappears from /api/unplayable while it runs.
 /// Returns 202 Accepted immediately; the job runs in the background.
 async fn retry_conversion_post(
@@ -652,6 +652,7 @@ async fn retry_conversion_post(
                 if !snap.text.is_empty() {
                     let mut queue = state_poll.queue.lock().unwrap();
                     let _ = queue.update(job_id, |j| {
+                        if j.status == queue::JobStatus::Cancelled { return; }
                         j.progress_text = Some(snap.text.clone());
                         if let Some(p) = snap.pct {
                             j.progress_pct = Some(p);
@@ -662,7 +663,7 @@ async fn retry_conversion_post(
             }
         });
 
-        let outcome = ingest::retry_conversion(&state_bg, id, Some(sink_for_ingest)).await;
+        let outcome = ingest::retry_conversion(&state_bg, id, Some(sink_for_ingest), Some(job_id)).await;
         ingest_done.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = poll_task.await;
 
@@ -674,7 +675,7 @@ async fn retry_conversion_post(
         let mut queue = state_bg.queue.lock().unwrap();
         match outcome {
             Ok(true) => {
-                // Successfully converted — drop the source file and mark done.
+                // Successfully converted - drop the source file and mark done.
                 let src_path = state_bg.db.lock().unwrap().as_ref()
                     .and_then(|d| d.get_video_by_id(id).ok().flatten())
                     .map(|v| v.path);
@@ -685,6 +686,7 @@ async fn retry_conversion_post(
                     }
                 }
                 let _ = queue.update(job_id, |j| {
+                    if j.status == queue::JobStatus::Cancelled { return; }
                     j.status = queue::JobStatus::Done;
                     j.progress_pct = Some(100.0);
                     j.progress_text = None;
@@ -694,6 +696,7 @@ async fn retry_conversion_post(
             }
             Ok(false) => {
                 let _ = queue.update(job_id, |j| {
+                    if j.status == queue::JobStatus::Cancelled { return; }
                     j.status = queue::JobStatus::Failed;
                     j.progress_pct = None;
                     j.error = Some("conversion failed (video kept in DB as unplayable)".to_string());
@@ -704,6 +707,7 @@ async fn retry_conversion_post(
             Err(e) => {
                 let msg = format!("{e:#}");
                 let _ = queue.update(job_id, |j| {
+                    if j.status == queue::JobStatus::Cancelled { return; }
                     j.status = queue::JobStatus::Failed;
                     j.progress_pct = None;
                     j.error = Some(msg.clone());
@@ -885,7 +889,7 @@ struct ImportRequest {
 }
 
 /// GET /api/queue/jobs → list the in-memory YouTube import job queue.
-/// Public (shows status/progress only — no secrets).
+/// Public (shows status/progress only - no secrets).
 /// GET /api/queue/jobs → the Conversion Queue view.
 ///
 /// Returns every video whose source path sits under the configured
@@ -907,7 +911,7 @@ async fn list_import_jobs(
         }
     };
 
-    // All in-memory jobs (live or finished) — recent-first.
+    // All in-memory jobs (live or finished) - recent-first.
     let live_jobs: Vec<queue::Job> = state.queue.lock().unwrap().list();
 
     // All DB videos whose source lives under the youtube download dir.
@@ -922,7 +926,7 @@ async fn list_import_jobs(
     let mut entries: Vec<serde_json::Value> = Vec::new();
     let mut live_matched: std::collections::HashSet<u64> = std::collections::HashSet::new();
 
-    // 1. DB-derived entries — every /youtube-sourced video.
+    // 1. DB-derived entries - every /youtube-sourced video.
     for v in db_videos.iter() {
         let path = std::path::PathBuf::from(&v.path);
         if !path.starts_with(std::path::Path::new(&youtube_dir)) {
@@ -963,7 +967,7 @@ async fn list_import_jobs(
         }));
     }
 
-    // 2. Live jobs with no DB match (still downloading or just started) —
+    // 2. Live jobs with no DB match (still downloading or just started) -
     //    include them under their own title.
     for j in live_jobs.iter() {
         if live_matched.contains(&j.id) {
@@ -1020,10 +1024,50 @@ async fn retry_import_job(
     }
 }
 
+/// POST /api/queue/jobs/:id/cancel - kill the in-flight yt-dlp/ffmpeg child
+/// and mark the job as cancelled (admin-only). The job is NOT removed from the
+/// store - it remains visible as "cancelled" so the user sees what happened.
+async fn cancel_queue_job(
+    State(state): State<AppState>,
+    PathExtract(id): PathExtract<u64>,
+    req: Request<Body>,
+) -> Response {
+    if !is_authenticated(&state, &req) {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
+    }
+    let exists = {
+        let queue = state.queue.lock().unwrap();
+        queue.get(id).is_some()
+    };
+    if !exists {
+        return json_response(StatusCode::NOT_FOUND, json!({"error": "job not found"}));
+    }
+
+    // Kill the in-flight child if there is one (downloading or converting).
+    let killed = crate::cancel::kill(id);
+
+    // Mark the job as cancelled (the background task may also overwrite this
+    // state after the child is killed - see the outcome handler).
+    let updated = {
+        let mut queue = state.queue.lock().unwrap();
+        queue.update(id, |j| {
+            j.status = queue::JobStatus::Cancelled;
+            j.progress_text = None;
+            j.progress_pct = None;
+            j.error = Some("cancelled".to_string());
+        })
+    };
+
+    json_response(
+        StatusCode::OK,
+        json!({"ok": true, "killed": killed, "job": updated}),
+    )
+}
+
 /// DELETE /api/queue/jobs/:id → remove an in-memory queue job (admin-only).
 ///
-/// Orphaned jobs — e.g. after the video was deleted from the library (its
-/// DB row and source file are already gone) — no longer exist in the DB, so
+/// Orphaned jobs - e.g. after the video was deleted from the library (its
+/// DB row and source file are already gone) - no longer exist in the DB, so
 /// the queue's list merge can never learn about them. This handler drops the
 /// job from the in-memory store and best-effort cleans any leftover
 /// artifacts (source file, thumbnail, audio, HLS dir) found under the job's
@@ -1061,7 +1105,7 @@ async fn delete_queue_job(
     if let Some(src) = job.source_path.as_ref() {
         let _ = std::fs::remove_file(src);
     }
-    // Thumbnail / audio / HLS dir — only the job's own ids are cleaned.
+    // Thumbnail / audio / HLS dir - only the job's own ids are cleaned.
     if let Some(vid) = job.video_id {
         let _ = std::fs::remove_dir_all(data_dir.join("hls").join(format!("{vid}")));
         let _ = std::fs::remove_file(data_dir.join("thumbnails").join(format!("{vid}.jpg")));
@@ -1654,7 +1698,7 @@ async fn list_conversions(State(state): State<AppState>, _req: Request<Body>) ->
 async fn list_unplayable(State(state): State<AppState>, _req: Request<Body>) -> Response {
     // Public read-only endpoint: surfacing stuck/unplayable videos next to
     // the in-flight queue gives the user visibility into both. Videos still
-    // being converted are not "failed" — they are in the in-flight queue, so
+    // being converted are not "failed" - they are in the in-flight queue, so
     // exclude them here.
     let inflight_ids: Vec<u64> = state
         .conversions
@@ -1850,7 +1894,7 @@ async fn audio_file(
 
     // Self-healing: the file is served only if present and non-empty. If it's
     // missing (or a stale/empty path), re-bake it from the source and persist
-    // the audio_path — a missing .m4a never dies with a silent 404.
+    // the audio_path - a missing .m4a never dies with a silent 404.
     let (video, audio_dir) = {
         let cfg_guard = state.config.lock().unwrap();
         let c = match cfg_guard.as_ref() {
@@ -1896,7 +1940,7 @@ async fn audio_file(
         }
     };
 
-    // Persist the audio_path (self-healing) — the next request hits the fast path.
+    // Persist the audio_path (self-healing) - the next request hits the fast path.
     {
         let db_guard = state.db.lock().unwrap();
         if let Some(db) = db_guard.as_ref() {
@@ -1964,6 +2008,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/queue", get(list_queue).post(add_to_queue))
         .route("/api/queue/jobs", get(list_import_jobs))
         .route("/api/queue/jobs/:id/retry", post(retry_import_job))
+        .route("/api/queue/jobs/:id/cancel", post(cancel_queue_job))
         .route("/api/queue/jobs/:id", delete(delete_queue_job))
         .route(
             "/api/queue/:id",
@@ -2816,7 +2861,7 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let playlist_id = json["id"].as_u64().unwrap();
 
-        // List playlists — should include the created playlist with count 0
+        // List playlists - should include the created playlist with count 0
         let resp = call_api(&state, "GET", "/api/playlists", "", "").await;
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -2835,7 +2880,7 @@ mod tests {
         assert_eq!(json["items"].as_array().unwrap().len(), 1);
         assert_eq!(json["items"][0]["video_id"], video_id);
 
-        // Delete playlist — cascade removes the items too
+        // Delete playlist - cascade removes the items too
         let resp = call_api(&state, "DELETE", &format!("/api/playlists/{playlist_id}"), "", "session=tok").await;
         assert_eq!(resp.status(), StatusCode::OK);
 

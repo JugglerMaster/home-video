@@ -1,5 +1,6 @@
 pub mod audio_bake;
 pub mod auth;
+pub mod cancel;
 pub mod cleanup;
 pub mod config;
 pub mod db;

@@ -605,3 +605,6 @@ footer {
     border-top: 1px solid var(--border);
     margin-top: 2rem;
 }
+
+.cq-cancelled { background: #f1e4c3; color: #7a5d10; }
+.cq-cancel { background: #b4231b; color: #fff; border: 1px solid #8c1815; }

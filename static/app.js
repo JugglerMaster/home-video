@@ -285,27 +285,36 @@ function renderConversionQueue(jobs) {
         const isConverting = status === "converting";
         const isFailed = status === "failed";
         const isDone = status === "done";
+        const isCancelled = status === "cancelled";
         const isInflight = isDownloading || isConverting;
 
         const pct = (typeof j.progress_pct === "number") ? Math.round(j.progress_pct) : null;
         const raw = j.progress_text ? esc(j.progress_text) : "";
         const version = isFailed ? (esc(j.error || "failed")) : null;
 
-        const phase = isDownloading
-            ? "Downloading " + pct + "%"
-            : isConverting
-                ? "Converting " + pct + "%"
-                : isDone
-                    ? "Done"
-                    : isFailed
-                        ? "Failed"
-                        : status;
-        const phaseColor = isDone ? "done" : (isFailed ? "failed" : (isInflight ? "inflight" : "unknown"));
+        const phase = isCancelled
+            ? "Cancelled"
+            : isDownloading
+                ? (pct === null ? "Downloading…" : "Downloading " + pct + "%")
+                : isConverting
+                    ? (pct === null ? "Converting…" : "Converting " + pct + "%")
+                    : isDone
+                        ? "Done"
+                        : isFailed
+                            ? "Failed"
+                            : status;
+        const phaseColor = isDone ? "done" : (isFailed ? "failed" : (isCancelled ? "cancelled" : (isInflight ? "inflight" : "unknown")));
 
-        const retryBtn = isFailed
-            ? (j.source_exists === false
-                ? " <span class='cq-retry-note'>missing source — cannot retry</span> <button class='small-btn cq-remove' data-remove-job='" + (j.id || "") + "'>Remove</button>"
-                : " <button class='small-btn' data-retry-video='" + j.video_id + "' data-retry-job='" + (j.id || "") + "'>Retry</button>")
+        const retryBtn = isCancelled && session.authenticated
+            ? " <button class='small-btn' data-retry-video='" + j.video_id + "' data-retry-job='" + (j.id || "") + "'>Retry</button>"
+            : isFailed
+                ? (j.source_exists === false
+                    ? " <span class='cq-retry-note'>missing source — cannot retry</span> <button class='small-btn cq-remove' data-remove-job='" + (j.id || "") + "'>Remove</button>"
+                    : " <button class='small-btn' data-retry-video='" + j.video_id + "' data-retry-job='" + (j.id || "") + "'>Retry</button>")
+                : "";
+
+        const cancelBtn = isInflight && session.authenticated
+            ? " <button class='small-btn cq-cancel' data-cancel-job='" + (j.id || "") + "'>Cancel</button>"
             : "";
 
         const bar = isInflight
@@ -319,6 +328,7 @@ function renderConversionQueue(jobs) {
             (raw ? "<div class='cq-progress'>" + raw + "</div>" : "") +
             (isFailed && version ? "<div class='cq-error'>" + version + "</div>" : "") +
             retryBtn +
+            cancelBtn +
         "</li>";
     }).join("");
 
@@ -336,6 +346,25 @@ function renderConversionQueue(jobs) {
                 url = "/api/videos/" + vid + "/retry-conversion";
             }
             fetch(url, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: "{}"
+            }).then(function () {
+                loadConversionQueue();
+            }).catch(function () {
+                btn.disabled = false;
+            });
+        });
+    });
+
+    // Cancel — kill the in-flight yt-dlp / ffmpeg child and mark the job
+    // Cancelled. The endpoint is admin-only; hide the button otherwise.
+    list.querySelectorAll("[data-cancel-job]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            const jobId = btn.dataset.cancelJob;
+            if (!jobId) return;
+            btn.disabled = true;
+            fetch("/api/queue/jobs/" + jobId + "/cancel", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: "{}"

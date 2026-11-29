@@ -13,6 +13,7 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
@@ -22,6 +23,7 @@ use crate::db::Video;
 use crate::server::AppState;
 use crate::audio_bake::bake_audio_file;
 use crate::server::ConversionItem;
+use crate::cancel;
 
 /// Video file extensions we recognize (case-insensitive).
 const VIDEO_EXTS: [&str; 11] = [
@@ -360,6 +362,7 @@ pub fn hls(
     settings: &ConvertSettings,
     duration: f64,
     on_progress: Option<std::sync::Arc<std::sync::Mutex<ProgressSnapshot>>>,
+    job_id: Option<u64>,
 ) -> Result<()> {
     fs::create_dir_all(out_dir)?;
     let src_str = src.display().to_string();
@@ -405,6 +408,19 @@ pub fn hls(
         .spawn()
         .context("ffmpeg hls")?;
     let stderr = child.stderr.take().unwrap();
+
+    // For a cancel-able job: move the child into the shared registry handle
+    // so the /api/queue/jobs/:id/cancel endpoint can kill it mid-flight.
+    // In the unregistered path the child stays local and waits the same way.
+    enum ChildHolder {
+        Local(std::process::Child),
+        Registered(Arc<Mutex<Option<std::process::Child>>>),
+    }
+    let mut child_holder = if let Some(j) = job_id {
+        ChildHolder::Registered(cancel::register(j, child))
+    } else {
+        ChildHolder::Local(child)
+    };
     let progress_sink = on_progress.clone();
     // Read stderr in a dedicated thread so the child can progress while we
     // wait for it to exit.
@@ -424,9 +440,21 @@ pub fn hls(
             }
         }
     });
-    let status = child.wait().context("ffmpeg hls")?;
+    let reader_status = match &mut child_holder {
+        ChildHolder::Local(c) => c.wait().context("ffmpeg hls")?,
+        ChildHolder::Registered(h) => {
+            let mut guard = h.lock().unwrap();
+            let child = guard.as_mut().unwrap();
+            let s = child.wait().context("ffmpeg hls")?;
+            let _ = guard.take();
+            s
+        }
+    };
+    if let Some(j) = job_id {
+        cancel::drop(j);
+    }
     let _ = reader.join();
-    if !status.success() {
+    if !reader_status.success() {
         return Err(anyhow::anyhow!("hls failed"));
     }
     Ok(())
@@ -447,6 +475,7 @@ pub async fn ingest(
     path: &Path,
     title: Option<&str>,
     on_progress: Option<std::sync::Arc<std::sync::Mutex<ProgressSnapshot>>>,
+    job_id: Option<u64>,
 ) -> Result<Option<IngestOutcome>> {
     let fp = fingerprint(path)?;
 
@@ -561,6 +590,7 @@ pub async fn ingest(
             &convert_owned,
             probe.duration,
             on_progress,
+            job_id,
         )
     });
     let audio_future = tokio::task::spawn_blocking(move || {
@@ -628,6 +658,7 @@ pub async fn retry_conversion(
     state: &AppState,
     video_id: u64,
     on_progress: Option<std::sync::Arc<std::sync::Mutex<ProgressSnapshot>>>,
+    job_id: Option<u64>,
 ) -> Result<bool> {
     let (source_path, codec) = {
         let db_guard = state.db.lock().unwrap();
@@ -692,6 +723,7 @@ pub async fn retry_conversion(
             &convert_for_hls,
             probe.duration,
             on_progress,
+            job_id,
         )
     });
 
@@ -743,7 +775,7 @@ pub async fn scan(state: &AppState) -> Result<usize> {
     let files = scan_video_files(&dirs);
     let mut ingested = 0;
     for f in files {
-        match ingest(state, &f, None, None).await {
+        match ingest(state, &f, None, None, None).await {
             Ok(Some(_)) => ingested += 1,
             Ok(None) => {}
             Err(e) => eprintln!("scan ingest error for {:?}: {e}", f),

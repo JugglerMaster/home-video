@@ -12,6 +12,7 @@
 
 use crate::ingest::ingest;
 use crate::queue::{Job, JobStatus, Store};
+use crate::cancel;
 use crate::server::AppState;
 use anyhow::{Context, Result};
 use std::path::Path;
@@ -118,6 +119,37 @@ async fn yt_download_file(
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let tx_clone = tx;
 
+    // Run a concurrent drain so the queue shows live progress while the
+    // download is in flight (the old pattern drained the channel only
+    // after the download finished — the job showed no progress during it).
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_bg = done.clone();
+    let drain_task = tokio::spawn(async move {
+        let rx = rx;
+        let queue_store = queue_store;
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                Ok(line) => {
+                    let pct = parse_download_pct(&line);
+                    let mut queue = queue_store.lock().unwrap();
+                    let _ = queue.update(job_id, |j| {
+                        if j.status == JobStatus::Cancelled { return; }
+                        j.progress_text = Some(line.clone());
+                        if let Some(p) = pct {
+                            j.progress_pct = Some(p);
+                        }
+                    });
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if done_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+
     let out = spawn_blocking(move || -> anyhow::Result<std::process::Output> {
         let mut child = std::process::Command::new("yt-dlp")
             // Prefer a single mp4 file (best video + best audio merged);
@@ -135,6 +167,7 @@ async fn yt_download_file(
             .context("run yt-dlp download")?;
         let stderr = child.stderr.take().unwrap();
         let stdout = child.stdout.take().unwrap();
+        let handle = cancel::register(job_id, child);
         let tx_clone2 = tx_clone;
         let reader = std::thread::spawn(move || {
             use std::io::{BufRead, BufReader};
@@ -155,8 +188,9 @@ async fn yt_download_file(
                 let _ = tx_clone2.send(line);
             }
         });
-        let status = child.wait().context("yt-dlp download")?;
+        let status = handle.lock().unwrap().as_mut().unwrap().wait().context("yt-dlp download")?;
         let _ = reader.join();
+        cancel::drop(job_id);
         Ok(std::process::Output {
             status,
             stdout: Vec::new(),
@@ -166,19 +200,8 @@ async fn yt_download_file(
     .await
     .map_err(|e| anyhow::anyhow!("yt-dlp spawn: {e}"))?;
     let out = out?;
-
-    // Drain the progress channel — every line is fed into the job's
-    // progress_text, and the download percent is parsed from it.
-    while let Ok(line) = rx.try_recv() {
-        let pct = parse_download_pct(&line);
-        let mut queue = queue_store.lock().unwrap();
-        let _ = queue.update(job_id, |j| {
-            j.progress_text = Some(line.clone());
-            if let Some(p) = pct {
-                j.progress_pct = Some(p);
-            }
-        });
-    }
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = drain_task.await;
 
     if !out.status.success() {
         return Err(anyhow::anyhow!("yt-dlp download failed"));
@@ -364,6 +387,7 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
                     eprintln!("import job {job_id}: download failed: {msg}");
                     let mut queue = state_bg.queue.lock().unwrap();
                     let _ = queue.update(job_id, |j| {
+                        if j.status == JobStatus::Cancelled { return; }
                         j.status = JobStatus::Failed;
                         j.progress_pct = None;
                         j.error = Some(msg);
@@ -377,6 +401,7 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
             {
                 let mut queue = state_bg.queue.lock().unwrap();
                 let _ = queue.update(job_id, |j| {
+                    if j.status == JobStatus::Cancelled { return; }
                     j.source_path = Some(source_path.clone());
                     j.status = JobStatus::Converting;
                     j.progress_pct = None;
@@ -401,6 +426,7 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
                     if !snap.text.is_empty() {
                         let mut queue = state_poll.queue.lock().unwrap();
                         let _ = queue.update(job_id, |j| {
+                            if j.status == JobStatus::Cancelled { return; }
                             j.progress_text = Some(snap.text.clone());
                             if let Some(p) = snap.pct {
                                 j.progress_pct = Some(p);
@@ -415,6 +441,7 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
                 &source_path_for_ingest,
                 Some(title_for_ingest.as_str()),
                 Some(sink_for_ingest),
+                Some(job_id),
             )
             .await;
             ingest_done.store(true, Ordering::Relaxed);
@@ -433,6 +460,7 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
                         let _ = std::fs::remove_file(source_path.as_path());
                         let mut queue = state_bg.queue.lock().unwrap();
                         let _ = queue.update(job_id, |j| {
+                            if j.status == JobStatus::Cancelled { return; }
                             j.video_id = Some(outcome.video_id);
                             j.status = JobStatus::Done;
                             j.progress_pct = Some(100.0);
@@ -443,6 +471,7 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
                         eprintln!("import job {job_id}: conversion failed for id {}", outcome.video_id);
                         let mut queue = state_bg.queue.lock().unwrap();
                         let _ = queue.update(job_id, |j| {
+                            if j.status == JobStatus::Cancelled { return; }
                             j.status = JobStatus::Failed;
                             j.progress_pct = None;
                             j.error = Some("conversion failed (video kept in DB as unplayable)".to_string());
@@ -455,6 +484,7 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
                     let _ = std::fs::remove_file(source_path.as_path());
                     let mut queue = state_bg.queue.lock().unwrap();
                     let _ = queue.update(job_id, |j| {
+                        if j.status == JobStatus::Cancelled { return; }
                         j.status = JobStatus::Done;
                         j.progress_pct = Some(100.0);
                         j.progress_text = None;
@@ -465,6 +495,7 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
                     let msg = format!("{e:#}");
                     let mut queue = state_bg.queue.lock().unwrap();
                     let _ = queue.update(job_id, |j| {
+                        if j.status == JobStatus::Cancelled { return; }
                         j.status = JobStatus::Failed;
                         j.error = Some(msg);
                         j.progress_text = if snap.text.is_empty() { None } else { Some(snap.text.clone()) };
@@ -560,6 +591,7 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
     {
         let mut queue = state.queue.lock().unwrap();
         let _ = queue.update(job_id, |j| {
+            if j.status == JobStatus::Cancelled { return; }
             j.source_path = Some(source_path.clone());
             j.status = JobStatus::Converting;
             j.progress_pct = None;
@@ -582,6 +614,7 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
             if !snap.text.is_empty() {
                 let mut queue = state_poll.queue.lock().unwrap();
                 let _ = queue.update(job_id, |j| {
+                    if j.status == JobStatus::Cancelled { return; }
                     j.progress_text = Some(snap.text.clone());
                     if let Some(p) = snap.pct {
                         j.progress_pct = Some(p);
@@ -597,6 +630,7 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
         &source_path_for_ingest,
         Some(title.as_str()),
         Some(sink_for_ingest),
+        Some(job_id),
     )
     .await;
     ingest_done.store(true, Ordering::Relaxed);
@@ -612,6 +646,7 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
                 let _ = std::fs::remove_file(source_path.as_path());
                 let mut queue = state.queue.lock().unwrap();
                 let _ = queue.update(job_id, |j| {
+                    if j.status == JobStatus::Cancelled { return; }
                     j.video_id = Some(outcome.video_id);
                     j.status = JobStatus::Done;
                     j.progress_pct = Some(100.0);
@@ -622,6 +657,7 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
                 // HLS failed — keep the source, mark Failed.
                 let mut queue = state.queue.lock().unwrap();
                 let _ = queue.update(job_id, |j| {
+                    if j.status == JobStatus::Cancelled { return; }
                     j.status = JobStatus::Failed;
                     j.progress_pct = None;
                     j.error = Some("conversion failed (video kept in DB as unplayable)".to_string());
@@ -633,6 +669,7 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
             let _ = std::fs::remove_file(source_path.as_path());
             let mut queue = state.queue.lock().unwrap();
             let _ = queue.update(job_id, |j| {
+                if j.status == JobStatus::Cancelled { return; }
                 j.status = JobStatus::Done;
                 j.progress_pct = Some(100.0);
                 j.error = None;
@@ -643,6 +680,7 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
             let msg = format!("{e:#}");
             let mut queue = state.queue.lock().unwrap();
             let _ = queue.update(job_id, |j| {
+                if j.status == JobStatus::Cancelled { return; }
                 j.status = JobStatus::Failed;
                 j.error = Some(msg.clone());
                 j.progress_text = if snap.text.is_empty() { None } else { Some(snap.text.clone()) };

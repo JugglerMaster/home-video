@@ -20,6 +20,8 @@ pub enum JobStatus {
     Failed,
     /// Fully converted and the source file was deleted.
     Done,
+    /// Cancelled by the user (the child process was killed).
+    Cancelled,
 }
 
 impl JobStatus {
@@ -30,6 +32,7 @@ impl JobStatus {
             JobStatus::Converting => "converting",
             JobStatus::Failed => "failed",
             JobStatus::Done => "done",
+            JobStatus::Cancelled => "cancelled",
         }
     }
 }
