@@ -375,16 +375,45 @@ h3 { margin-top: 1.5rem; }
     margin-bottom: 1rem;
     font-size: 0.9rem;
     color: var(--muted);
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
 }
-.banner span {
+.banner .queue-line {
     display: block;
     line-height: 1.4;
 }
-.banner span:first-child {
+.banner .queue-inflight {
     color: #ffd27a;
 }
-.banner span:nth-child(2) {
+.banner .queue-failed-head {
     color: #ff9c9c;
+    font-weight: 600;
+}
+.banner .queue-failed-item {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+}
+.banner .queue-failed-title {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 70%;
+}
+.banner .queue-hint {
+    font-size: 0.8rem;
+    color: var(--muted);
+    font-style: italic;
+}
+.banner .queue-delete {
+    margin-left: auto;
+}
+.banner .queue-delete-hint {
+    font-size: 0.75rem;
+    color: var(--muted);
+    font-style: italic;
 }
 .row { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; }
 @media (max-width: 700px) { .row { grid-template-columns: 1fr; } }

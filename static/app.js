@@ -815,22 +815,58 @@ function pollConversions() {
         fetch("/api/unplayable").then(function (r) { return r.ok ? r.json() : { count: 0, items: [] }; }),
     ]).then(function ([inflight, unplayable]) {
         const banner = document.getElementById("conversion-banner");
-        const lines = [];
+        const parts = [];
         if (inflight.count > 0) {
             const titles = inflight.items.slice(0, 5).map(function (i) { return esc(i.title); }).join(", ");
             const extra = inflight.count > 5 ? " + " + (inflight.count - 5) + " more" : "";
-            lines.push("Converting " + inflight.count + " video(s): " + titles + extra);
+            parts.push("<div class='queue-line'><span class='queue-inflight'>Converting " + inflight.count + " video(s): " + titles + extra + "</span></div>");
         }
         if (unplayable.count > 0) {
-            const titles = unplayable.items.slice(0, 5).map(function (i) { return esc(i.title); }).join(", ");
-            const extra = unplayable.count > 5 ? " + " + (unplayable.count - 5) + " more" : "";
-            lines.push("Not playable (" + unplayable.count + "): " + titles + extra + " — re-run conversion");
+            parts.push("<div class='queue-line queue-failed-head'>Failed conversion" + (unplayable.count > 1 ? " (" + unplayable.count + ")" : "") + ":</div>");
+            unplayable.items.forEach(function (item) {
+                const deleteBtn = session.authenticated
+                    ? "<button class='small-btn queue-delete' data-delete-failed='" + item.video_id + "' title='Delete the failed video'>Delete</button>"
+                    : "<span class='queue-delete-hint'>(not signed in)</span>";
+                parts.push(
+                    "<div class='queue-failed-item'>" +
+                        "<span class='queue-failed-title'>" + esc(item.title) + "</span>" +
+                        "<span class='sub'>" + formatDuration(item.duration) + "</span>" +
+                        deleteBtn +
+                    "</div>"
+                );
+            });
+            parts.push("<div class='queue-hint'>Re-run conversion or delete the failed video</div>");
         }
-        if (lines.length === 0) {
+        if (parts.length === 0) {
             banner.style.display = "none";
         } else {
             banner.style.display = "block";
-            banner.innerHTML = lines.map(function (l) { return "<span>" + l + "</span>"; }).join(" ");
+            banner.innerHTML = parts.join("");
+            banner.querySelectorAll("[data-delete-failed]").forEach(function (btn) {
+                btn.addEventListener("click", function () {
+                    const id = parseInt(btn.dataset.deleteFailed);
+                    const item = unplayable.items.find(function (x) { return x.video_id === id; });
+                    if (!item) return;
+                    const confirmMsg = "Delete the failed video \"" + item.title + "\"? This removes the video, its DB row, and all generated artifacts.";
+                    if (!confirm(confirmMsg)) return;
+                    btn.disabled = true;
+                    fetch("/api/videos/" + id, { method: "DELETE" }).then(function (r) {
+                        return r.ok ? r.json() : { error: "HTTP " + r.status };
+                    }).then(function (d) {
+                        if (d && d.error) {
+                            alert("Delete failed: " + d.error);
+                            btn.disabled = false;
+                        } else {
+                            pollConversions();
+                            if (typeof renderLibrary === "function") renderLibrary();
+                            if (typeof loadQueue === "function") loadQueue();
+                        }
+                    }).catch(function () {
+                        alert("Delete failed: Network error");
+                        btn.disabled = false;
+                    });
+                });
+            });
         }
     }).catch(function () {
         document.getElementById("conversion-banner").style.display = "none";
