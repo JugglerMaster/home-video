@@ -305,6 +305,21 @@
         </section>
     </main>
 
+    <!-- Playlist import-confirm modal — shows when a playlist URL needs
+         confirmation so the user can pick whole-playlist vs first-video vs
+         cancel before queued downloads start. -->
+    <div id="import-modal" class="import-modal" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="import-modal-title">
+        <div class="import-modal-panel">
+            <h3 id="import-modal-title">Import this playlist?</h3>
+            <p class="muted" id="import-modal-body"></p>
+            <div class="import-modal-actions">
+                <button id="import-whole-btn" type="button">Import whole playlist</button>
+                <button id="import-first-btn" type="button">Import only first video</button>
+                <button id="import-cancel-btn" type="button" class="import-modal-cancel">Cancel</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Minimized "Now playing" bar - appears while a video is playing so
          the user can return to the player instead of losing it (#26). -->
     <div id="now-playing-bar" class="now-playing-bar" style="display:none;">

@@ -1412,7 +1412,11 @@ function init() {
             loadPlaylists();
         });
     });
-    function queueImport(url, confirmPlaylist, btn, msgEl) {
+    // Playlist URL needs an explicit import mode — "whole" queues every
+    // video, "first" queues only the first video, and "cancel" queues nothing.
+    // The server returns 409 when called without a mode; the modal below lets
+    // the user pick one, then we POST the URL with the chosen mode.
+    function queueImport(url, mode, btn, msgEl) {
         btn.textContent = "Importing\u2026";
         btn.disabled = true;
         msgEl.textContent = "";
@@ -1420,21 +1424,21 @@ function init() {
         fetch("/api/import", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ url, confirm_playlist: !!confirmPlaylist })
+            body: JSON.stringify({ url, mode: mode })
         }).then(function (r) {
             if (r.status === 409) {
-                // Playlist URL — the server is asking for explicit confirmation.
+                // No mode chosen — show the picker modal and re-POST with the
+                // mode the user picks. Modal resolution is a Promise we await
+                // before re-POSTing the URL.
                 return r.json().then(function (j) {
                     const title = (j.playlist_title || "this playlist").trim();
                     const count = (j.count || 0);
-                    const ok = window.confirm(
-                        "Import the whole playlist \u201c" + title + "\u201d — " + count +
-                        " videos (async)?\n\nThis downloads and converts every video below."
-                    );
-                    if (!ok) {
-                        throw new Error("Cancelled.");
-                    }
-                    return queueImport(url, true, btn, msgEl);
+                    return openImportPlaylistModal(title, count).then(function (mode2) {
+                        if (mode2 === "cancel") {
+                            throw new Error("Cancelled.");
+                        }
+                        return queueImport(url, mode2, btn, msgEl);
+                    });
                 });
             }
             if (!r.ok) {
@@ -1444,15 +1448,12 @@ function init() {
             }
             return r.json();
         }).then(function (j) {
-            // The 409-confirm path resolves the inner queueImport, whose
-            // own finally/message handling already ran — nothing to do here.
             if (!j || typeof j !== "object") return;
             const n = (j.jobs || []).length;
             msgEl.textContent = n > 0 ? "Added to the queue (" + n + " video(s))." : "No videos returned.";
             msgEl.className = "success";
             document.getElementById("youtube-url").value = "";
             renderLibrary();
-            // Jump to the Conversion Queue to watch the import progress live.
             activate("queue");
         }).catch(function (e) {
             if (e && e.message && e.message.indexOf("Cancelled") >= 0) {
@@ -1467,10 +1468,36 @@ function init() {
             btn.disabled = false;
         });
     }
+
+    function openImportPlaylistModal(title, count) {
+        return new Promise(function (resolve) {
+            const modal = document.getElementById("import-modal");
+            const body = document.getElementById("import-modal-body");
+            const wholeBtn = document.getElementById("import-whole-btn");
+            const firstBtn = document.getElementById("import-first-btn");
+            const cancelBtn = document.getElementById("import-cancel-btn");
+            modal.style.display = "flex";
+            document.getElementById("import-modal-title").textContent =
+                "Import \u201c" + title + "\u201d?";
+            body.textContent =
+                count + " videos in this playlist. Choose how to import — downloads and conversion run in the background.";
+            function close(mode) {
+                modal.style.display = "none";
+                wholeBtn.onclick = null;
+                firstBtn.onclick = null;
+                cancelBtn.onclick = null;
+                resolve(mode);
+            }
+            wholeBtn.onclick = function () { close("whole"); };
+            firstBtn.onclick = function () { close("first"); };
+            cancelBtn.onclick = function () { close("cancel"); };
+        });
+    }
+
     document.getElementById("import-btn").addEventListener("click", () => {
         const url = document.getElementById("youtube-url").value.trim();
         if (!url) return;
-        queueImport(url, false, document.getElementById("import-btn"), document.getElementById("import-error"));
+        queueImport(url, null, document.getElementById("import-btn"), document.getElementById("import-error"));
     });
     document.getElementById("save-settings").addEventListener("click", () => {
         const payload = currentSettingsFormValues();

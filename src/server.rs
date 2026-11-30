@@ -62,6 +62,10 @@ pub struct AppState {
     pub conversions: Arc<Mutex<Vec<ConversionItem>>>,
     pub queue: Arc<Mutex<queue::Store>>,
     pub speakers: Arc<upnp::SpeakerStore>,
+    /// Bounded concurrency for conversion work (ffmpeg/thumbnail/audio).
+    /// Held across a video's conversion so multiple conversions never run at
+    /// the same time (downloads are unaffected).
+    pub conversion_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -75,6 +79,7 @@ impl AppState {
             conversions: Arc::new(Mutex::new(Vec::new())),
             queue: Arc::new(Mutex::new(queue::Store::new())),
             speakers: Arc::new(upnp::SpeakerStore::new()),
+            conversion_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 }
@@ -707,7 +712,7 @@ async fn retry_conversion_post(
 
         let mut queue = state_bg.queue.lock().unwrap();
         match outcome {
-            Ok(true) => {
+            Ok(Some(outcome)) if outcome.playable => {
                 // Successfully converted - drop the source file and mark done.
                 let src_path = state_bg.db.lock().unwrap().as_ref()
                     .and_then(|d| d.get_video_by_id(id).ok().flatten())
@@ -727,15 +732,22 @@ async fn retry_conversion_post(
                 });
                 eprintln!("retry-conversion: video {id} playable");
             }
-            Ok(false) => {
+            Ok(Some(outcome)) => {
+                let err = outcome
+                    .error
+                    .unwrap_or_else(|| "conversion failed (video kept in DB as unplayable)".to_string());
                 let _ = queue.update(job_id, |j| {
                     if j.status == queue::JobStatus::Cancelled { return; }
                     j.status = queue::JobStatus::Failed;
                     j.progress_pct = None;
-                    j.error = Some("conversion failed (video kept in DB as unplayable)".to_string());
+                    j.error = Some(err.clone());
                     j.progress_text = None;
                 });
                 eprintln!("retry-conversion: video {id} not playable (keeping source)");
+            }
+            Ok(None) => {
+                // Video was already processed / deduplicated — not actionable.
+                eprintln!("retry-conversion: video {id} already processed");
             }
             Err(e) => {
                 let msg = format!("{e:#}");
@@ -915,10 +927,10 @@ async fn remove_from_queue(
 #[derive(Deserialize)]
 struct ImportRequest {
     pub url: String,
-    /// When set, a plain playlist URL proceeds to actually create jobs.
-    /// Without this, a playlist URL yields a Preview (409) with title + count.
+    /// "first" queues only the first entry; "whole" queues all entries; unset
+    /// requests a preview (409) — the client re-sends with this set.
     #[serde(default)]
-    pub confirm_playlist: bool,
+    pub mode: Option<String>,
 }
 
 /// GET /api/queue/jobs → list the in-memory YouTube import job queue.
@@ -1170,7 +1182,7 @@ async fn import_post(State(state): State<AppState>, req: Request<Body>) -> Respo
     if url.is_empty() {
         return json_response(StatusCode::BAD_REQUEST, json!({"error": "url is required"}));
     }
-    match import::import(&state, &url, body.confirm_playlist).await {
+    match import::import(&state, &url, body.mode.as_deref()).await {
         Ok(import::ImportOutcome::Preview {
             playlist_title,
             count,

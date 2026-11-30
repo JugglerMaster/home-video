@@ -676,3 +676,41 @@ footer {
     margin-top: 0.3rem;
     opacity: 0.75;
 }
+
+/* Playlist import-confirm modal (whole / first / cancel) */
+.import-modal {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.55);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 500;
+}
+.import-modal-panel {
+    background: var(--panel);
+    border-radius: 12px;
+    padding: 20px 24px;
+    max-width: 440px;
+    width: calc(100% - 48px);
+    border: 1px solid var(--border);
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+}
+.import-modal-panel h3 { margin: 0 0 10px; font-size: 1.05rem; }
+.import-modal-panel p { margin: 0 0 18px; color: var(--muted); font-size: 0.9rem; }
+.import-modal-actions { display: flex; flex-direction: column; gap: 8px; }
+.import-modal-actions button {
+    padding: 10px 14px;
+    font-size: 0.92rem;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    cursor: pointer;
+    background: rgba(255,255,255,0.06);
+    color: var(--fg);
+    transition: background 0.15s ease, border-color 0.15s ease;
+    text-align: left;
+}
+.import-modal-actions button:first-child { border-color: var(--accent); }
+.import-modal-actions button:hover { background: rgba(255,255,255,0.10); border-color: var(--accent); }
+.import-modal-actions .import-modal-cancel { background: transparent; color: var(--muted); text-align: center; }
+.import-modal-actions .import-modal-cancel:hover { color: var(--fg); background: rgba(255,255,255,0.10); }

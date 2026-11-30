@@ -91,6 +91,7 @@ fn make_state(data_dir: PathBuf, db: Db) -> AppState {
         conversions: Arc::new(Mutex::new(Vec::new())),
         queue: Arc::new(Mutex::new(home_video::queue::Store::new())),
         speakers: Arc::new(upnp::SpeakerStore::new()),
+        conversion_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
     }
 }
 

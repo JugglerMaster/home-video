@@ -422,8 +422,10 @@ pub fn hls(
         ChildHolder::Local(child)
     };
     let progress_sink = on_progress.clone();
-    // Read stderr in a dedicated thread so the child can progress while we
-    // wait for it to exit.
+    // Keep the last lines of stderr so the failure can report the real cause
+    // (e.g. a codec the box can't encode) instead of a generic "hls failed".
+    let tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let tail_reader = tail.clone();
     let reader = std::thread::spawn(move || {
         use std::io::{BufRead, BufReader};
         let reader = BufReader::new(stderr);
@@ -437,6 +439,11 @@ pub fn hls(
                 let text = line.trim().to_string();
                 let mut guard = sink.lock().unwrap();
                 *guard = ProgressSnapshot { text, pct };
+            }
+            let mut tail = tail_reader.lock().unwrap();
+            tail.push(line.trim().to_string());
+            if tail.len() > 6 {
+                tail.remove(0);
             }
         }
     });
@@ -455,7 +462,13 @@ pub fn hls(
     }
     let _ = reader.join();
     if !reader_status.success() {
-        return Err(anyhow::anyhow!("hls failed"));
+        let tail_vec = tail.lock().unwrap().clone();
+        let detail = if tail_vec.is_empty() {
+            "hls failed".to_string()
+        } else {
+            format!("hls failed: {}", tail_vec.join(" | "))
+        };
+        return Err(anyhow::anyhow!(detail));
     }
     Ok(())
 }
@@ -467,6 +480,8 @@ pub fn hls(
 pub struct IngestOutcome {
     pub video_id: u64,
     pub playable: bool,
+    /// The ffmpeg/HLS failure detail when playable is false; None otherwise.
+    pub error: Option<String>,
 }
 
 /// Ingest a single video file into the app.
@@ -477,6 +492,13 @@ pub async fn ingest(
     on_progress: Option<std::sync::Arc<std::sync::Mutex<ProgressSnapshot>>>,
     job_id: Option<u64>,
 ) -> Result<Option<IngestOutcome>> {
+    // Serialize conversion (ffmpeg + thumbnail + audio pre-bake) so 2+ at a
+    // time doesn't overwhelm the box; downloads still run concurrently.
+    let _conversion_permit = match state.conversion_semaphore.acquire().await {
+        Ok(p) => Some(p),
+        Err(_) => return Ok(None), // semaphore closed: video is not processable
+    };
+
     let fp = fingerprint(path)?;
 
     // Prefer an explicit title (e.g. from yt-dlp metadata); fall back to the
@@ -597,13 +619,12 @@ pub async fn ingest(
         bake_audio_file(&audio_src_owned, &audio_dir_id_owned, audio_video_id)
     });
 
-    let hls_ok = match hls_future.await {
-        Ok(inner) => inner.is_ok(),
-        Err(e) => {
-            eprintln!("video {video_id}: hls join error: {e}");
-            false
-        }
+    let hls_result = match hls_future.await {
+        Ok(inner) => inner,
+        Err(e) => Err(anyhow::anyhow!("hls join error: {e}")),
     };
+    let hls_ok = hls_result.is_ok();
+    let hls_error = if hls_ok { None } else { Some(format!("{:#}", hls_result.unwrap_err())) };
     if !hls_ok {
         eprintln!(
             "video {video_id}: could not produce playable HLS (codec={codec}); marking unplayable"
@@ -645,6 +666,7 @@ pub async fn ingest(
     Ok(Some(IngestOutcome {
         video_id,
         playable: hls_ok,
+        error: hls_error,
     }))
 }
 
@@ -659,7 +681,11 @@ pub async fn retry_conversion(
     video_id: u64,
     on_progress: Option<std::sync::Arc<std::sync::Mutex<ProgressSnapshot>>>,
     job_id: Option<u64>,
-) -> Result<bool> {
+) -> Result<Option<IngestOutcome>> {
+    let _conversion_permit = match state.conversion_semaphore.acquire().await {
+        Ok(p) => Some(p),
+        Err(_) => return Err(anyhow::anyhow!("conversion semaphore closed")),
+    };
     let (source_path, codec) = {
         let db_guard = state.db.lock().unwrap();
         match &*db_guard {
@@ -734,13 +760,12 @@ pub async fn retry_conversion(
             None
         }
     };
-    let hls_ok = match hls_future.await {
-        Ok(inner) => inner.is_ok(),
-        Err(e) => {
-            eprintln!("retry_conversion video {video_id}: hls join error: {e}");
-            false
-        }
+    let hls_result = match hls_future.await {
+        Ok(inner) => inner,
+        Err(e) => Err(anyhow::anyhow!("hls join error: {e}")),
     };
+    let hls_ok = hls_result.is_ok();
+    let hls_error = if hls_ok { None } else { Some(format!("{:#}", hls_result.unwrap_err())) };
 
     if !hls_ok {
         eprintln!(
@@ -758,7 +783,11 @@ pub async fn retry_conversion(
         }
     }
 
-    Ok(hls_ok)
+    Ok(Some(IngestOutcome {
+        video_id,
+        playable: hls_ok,
+        error: hls_error,
+    }))
 }
 
 /// Run a full scan of all watch dirs.

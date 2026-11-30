@@ -244,10 +244,13 @@ pub enum ImportOutcome {
 }
 
 /// Import a YouTube URL (single video or playlist). Spawns a background task
-/// and returns the job ids immediately. `confirm_playlist` must be true to
-/// actually start a playlist import; without it, a playlist URL yields a
-/// Preview outcome instead of creating jobs.
-pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Result<ImportOutcome> {
+/// and returns the job ids immediately.
+/// `mode` controls how a playlist is imported:
+/// - `None` → preview first (409); nothing is queued yet
+/// - `Some("first")` → queue only the first entry
+/// - `Some("whole")` → queue all entries (no confirmation required)
+/// - anything else → queue all entries (no confirmation required)
+pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<ImportOutcome> {
     // Ensure the download dir exists.
     let youtube_download_dir = {
         let cfg = state.config.lock().unwrap();
@@ -306,11 +309,18 @@ pub async fn import(state: &AppState, url: &str, confirm_playlist: bool) -> Resu
     // Preview gate: a plain playlist URL (not a single-video-from-playlist URL)
     // requires explicit confirmation — the user shouldn't be queued into dozens
     // of downloads without seeing the count.
-    if is_playlist && !index.is_some() && !confirm_playlist {
+    if is_playlist && !index.is_some() && mode.is_none() {
         return Ok(ImportOutcome::Preview {
             playlist_title: playlist_title.clone(),
             count: entries.len(),
         });
+    }
+
+    // First-video-only: queue just the first entry (e.g. a radio link or a
+    // single-video-from-playlist share target).
+    if mode == Some("first") {
+        let first = entries.first().cloned().unwrap();
+        entries = vec![first];
     }
 
     // A per-import subdirectory so downloaded files don't collide across imports.
