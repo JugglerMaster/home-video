@@ -2114,6 +2114,14 @@ pub async fn run() -> anyhow::Result<()> {
         .unwrap_or_else(|| PathBuf::from(CONFIG_PATH_DEFAULT));
 
     let existing_config = config::load(&config_path)?;
+    if let Some(cfg) = &existing_config {
+        println!(
+            "home-video config loaded: port={port}, data_dir={:?}, watch_dirs={:?}, youtube_download_dir={:?}, scan_interval_s={}, anonymous_view={}",
+            cfg.data_dir, cfg.watch_dirs, cfg.youtube_download_dir, cfg.scan_interval_s, cfg.anonymous_view
+        );
+    } else {
+        println!("home-video: no config at {:?} (run setup wizard first)", config_path);
+    }
     // Build the db (from the config's data dir) and the state together, so
     // `existing_config` is not moved into the match and then reused.
     let (db, existing_config) = match existing_config {
@@ -2194,6 +2202,39 @@ pub async fn run() -> anyhow::Result<()> {
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!("home-video listening on http://{addr}");
+
+    // Periodic server-status heartbeat — keeps docker logs informative when
+    // the server is idle or busy (a conversion in progress, queue depth).
+    let status_state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let queue_jobs = status_state.queue.lock().map(|q| q.list().len()).unwrap_or(0);
+            let active_conversions = status_state
+                .conversions
+                .lock()
+                .map(|q| q.len())
+                .unwrap_or(0);
+            let db_videos = status_state
+                .db
+                .lock()
+                .map(|d| {
+                    d.as_ref()
+                        .and_then(|db| db.get_videos_sorted("title", "asc").ok())
+                        .map(|v| v.len())
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            let speakers = status_state
+                .speakers
+                .infos(std::time::Duration::from_secs(30))
+                .len();
+            println!(
+                "home-video status: up — queue_jobs={queue_jobs} active_conversions={active_conversions} videos={db_videos} speakers_seen={speakers}"
+            );
+        }
+    });
+
     axum::serve(listener, app).await?;
     Ok(())
 }

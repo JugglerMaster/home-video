@@ -398,8 +398,10 @@ pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<I
 
         for (i, entry) in entries_bg.iter().enumerate() {
             let job_id = job_ids_bg[i];
+            let entry_title = entry.title.clone();
 
             // 1. Download — stream the whole yt-dlp line into progress_text.
+            eprintln!("import job {job_id}: downloading — {entry_title}");
             let download_result: anyhow::Result<PathBuf> = async {
                 yt_download_file(
                     &entry.url,
@@ -442,6 +444,7 @@ pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<I
 
             // 3. Ingest — pass our progress sink into the pipeline and poll
             //    the sink while ingest runs so the queue shows live progress.
+            eprintln!("import job {job_id}: converting — {entry_title}");
             let state_for_ingest = state_bg.clone();
             let source_path_for_ingest = source_path.clone();
             let title_for_ingest = entry.title.clone();
@@ -452,6 +455,8 @@ pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<I
             let sink_poll = sink_src.clone();
             let state_poll = state_bg.clone();
             let poll_task = tokio::spawn(async move {
+                let t0 = std::time::Instant::now();
+                let mut last_log = std::time::Instant::now();
                 while !ingest_done_bg.load(Ordering::Relaxed) {
                     let snap = { sink_poll.lock().unwrap().clone() };
                     if !snap.text.is_empty() {
@@ -463,6 +468,11 @@ pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<I
                                 j.progress_pct = Some(p);
                             }
                         });
+                        if last_log.elapsed().as_secs() >= 5 && snap.pct.is_some() {
+                            let p = snap.pct.unwrap_or(0.0);
+                            eprintln!("import job {job_id}: converting — {p:.0}% ({:.0}s elapsed)", t0.elapsed().as_secs());
+                            last_log = std::time::Instant::now();
+                        }
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
                 }
@@ -487,6 +497,7 @@ pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<I
                 Ok(Some(outcome)) => {
                     if outcome.playable {
                         // Success — delete the source file and finish the job.
+                        eprintln!("import job {job_id}: conversion done — video id {}", outcome.video_id);
                         ingested_ids.push(outcome.video_id);
                         let _ = std::fs::remove_file(source_path.as_path());
                         let mut queue = state_bg.queue.lock().unwrap();
@@ -699,7 +710,10 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
     let ingest_done_bg = ingest_done.clone();
     let sink_poll = sink_src.clone();
     let state_poll = state.clone();
+    eprintln!("retry job {job_id}: converting — {title}");
     let poll_task = tokio::spawn(async move {
+        let t0 = std::time::Instant::now();
+        let mut last_log = std::time::Instant::now();
         while !ingest_done_bg.load(Ordering::Relaxed) {
             let snap = { sink_poll.lock().unwrap().clone() };
             if !snap.text.is_empty() {
@@ -711,6 +725,11 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
                         j.progress_pct = Some(p);
                     }
                 });
+                if last_log.elapsed().as_secs() >= 5 && snap.pct.is_some() {
+                    let p = snap.pct.unwrap_or(0.0);
+                    eprintln!("retry job {job_id}: converting — {p:.0}% ({:.0}s elapsed)", t0.elapsed().as_secs());
+                    last_log = std::time::Instant::now();
+                }
             }
             tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
         }
@@ -726,6 +745,7 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
     .await;
     ingest_done.store(true, Ordering::Relaxed);
     let _ = poll_task.await;
+    eprintln!("retry job {job_id}: ingest finished — {:?}", ingest_result.is_ok());
 
     let snap = {
         let sink = sink_src.lock().unwrap();
@@ -734,6 +754,7 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
     match ingest_result {
         Ok(Some(outcome)) => {
             if outcome.playable {
+                eprintln!("retry job {job_id}: conversion done — video id {}", outcome.video_id);
                 let _ = std::fs::remove_file(source_path.as_path());
                 let mut queue = state.queue.lock().unwrap();
                 let _ = queue.update(job_id, |j| {
