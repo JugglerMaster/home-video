@@ -445,6 +445,10 @@ function loadConversionQueue() {
     });
 }
 
+// Dismissed entries — in-memory for the session; a dismiss just filters the
+// entry from the view. Re-loading the page restores it.
+const hiddenQueueKeys = new Set();
+
 function renderConversionQueue(jobs) {
     const list = document.getElementById("conversion-queue-list");
     const empty = document.getElementById("queue-empty");
@@ -452,6 +456,18 @@ function renderConversionQueue(jobs) {
     if (jobs.length === 0) {
         empty.style.display = "";
         list.innerHTML = "";
+        return;
+    }
+    empty.style.display = "none";
+
+    // Filter out dismissed jobs for this session.
+    jobs = jobs.filter(function (j) {
+        const key = j.video_id ? "v" + j.video_id : (j.id ? "j" + j.id : null);
+        return !key || !hiddenQueueKeys.has(key);
+    });
+    if (jobs.length === 0) {
+        list.innerHTML = "";
+        empty.style.display = "";
         return;
     }
     empty.style.display = "none";
@@ -495,6 +511,13 @@ function renderConversionQueue(jobs) {
             ? " <button class='small-btn cq-cancel' data-cancel-job='" + (j.id || "") + "'>Cancel</button>"
             : "";
 
+        // Dismiss — hide this job from the session view (done/cancelled/failed).
+        // Failed-with-source also still offers Retry; the missing-source case
+        // keeps only Remove (backend cleanup), not Dismiss.
+        const dismissBtn = !isInflight && session.authenticated && !(isFailed && j.source_exists === false)
+            ? " <button class='small-btn cq-dismiss' data-dismiss-key='" + (j.video_id ? "v" + j.video_id : (j.id ? "j" + j.id : "")) + "' title='Dismiss this job from the queue'>Dismiss</button>"
+            : "";
+
         const bar = isInflight
             ? "<div class='cq-bar'><div class='cq-bar-fill' style='width:" + (pct || 0) + "%'></div></div>"
             : "";
@@ -507,6 +530,7 @@ function renderConversionQueue(jobs) {
             (isFailed && version ? "<div class='cq-error'>" + version + "</div>" : "") +
             retryBtn +
             cancelBtn +
+            dismissBtn +
         "</li>";
     }).join("");
 
@@ -571,6 +595,17 @@ function renderConversionQueue(jobs) {
             });
         });
     });
+
+    // Dismiss — hide a completed job from the current session view.
+    list.querySelectorAll("[data-dismiss-key]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            const key = btn.dataset.dismissKey;
+            if (!key) return;
+            hiddenQueueKeys.add(key);
+            loadConversionQueue();
+        });
+    });
+
 }
 
 // Auto-refresh the queue while it has active jobs — re-fetch every 4s only
