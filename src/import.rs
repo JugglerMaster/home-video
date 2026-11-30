@@ -538,6 +538,69 @@ pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<I
     }))
 }
 
+/// On startup — scan the YouTube download dir for stale partial download dirs
+/// (.part / .ytdl files left behind by a server restart mid-download) and push
+/// a Failed job into the queue so the user can see what was interrupted.
+/// Stale files are left on disk (the user can clean them up manually).
+pub fn recover_stale_downloads(state: &AppState) {
+    let download_dir = {
+        let cfg = state.config.lock().unwrap();
+        match &*cfg {
+            Some(c) => Some(PathBuf::from(&c.youtube_download_dir)),
+            None => None,
+        }
+    };
+    let Some(dir) = download_dir else { return };
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    let now = format!(
+        "{}.0",
+        std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap_or(std::time::Duration::from_secs(0))
+            .as_secs()
+    );
+    let mut queue = state.queue.lock().unwrap();
+    for entry in entries.flatten() {
+        if !entry.path().is_dir() { continue }
+        let partials: Vec<PathBuf> = match entry.path().read_dir() {
+            Ok(rd) => rd
+                .filter_map(|e| {
+                    let p = e.ok()?.path();
+                    if !p.is_file() { return None }
+                    let ext = p.extension()?.to_string_lossy().to_lowercase();
+                    if ext == "part" || ext == "ytdl" { Some(p) } else { None }
+                })
+                .collect(),
+            Err(_) => continue,
+        };
+        if partials.is_empty() { continue }
+        let basename_path = entry.path();
+        let basename = basename_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "import".to_string());
+        // Skip if a stale-job for this exact directory is already present.
+        if queue.list().iter().any(|j| j.url == basename && j.status == JobStatus::Failed) {
+            continue;
+        }
+        eprintln!("recover: stale download in {basename} — {} part file(s) — surfacing as failed", partials.len());
+        let job = Job {
+            id: 0,
+            title: format!("Stale download — {basename}"),
+            url: basename,
+            source_path: None,
+            video_id: None,
+            status: JobStatus::Failed,
+            progress_text: None,
+            progress_pct: None,
+            error: Some("interrupted by server restart — stale .part files left behind".to_string()),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        };
+        let _ = queue.add(job);
+    }
+}
+
 /// Re-run a failed job: retry the download (if the source file is missing) or
 /// the ingest (if the source file is still present).
 pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {

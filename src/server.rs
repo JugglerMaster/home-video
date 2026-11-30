@@ -2132,6 +2132,10 @@ pub async fn run() -> anyhow::Result<()> {
     };
     let state = AppState::new(config_path, existing_config, port, db);
 
+    // Surface interrupted downloads from a previous container incarnation as
+    // failed jobs in the queue (the in-memory store is lost on restart).
+    import::recover_stale_downloads(&state);
+
     // Background watcher: initial scan + loop every scan_interval_s.
     let watcher_state = state.clone();
     tokio::spawn(async move {
