@@ -130,6 +130,12 @@ async fn yt_download_file(
         loop {
             match rx.recv_timeout(std::time::Duration::from_millis(250)) {
                 Ok(line) => {
+                    // Skip the informational YouTube JS-runtime warning from the
+                    // progress stream — it's noise in the banner and is already
+                    // captured for the failure message.
+                    if line.contains("No supported JavaScript runtime") {
+                        continue;
+                    }
                     let pct = parse_download_pct(&line);
                     let mut queue = queue_store.lock().unwrap();
                     let _ = queue.update(job_id, |j| {
@@ -150,7 +156,7 @@ async fn yt_download_file(
         }
     });
 
-    let out = spawn_blocking(move || -> anyhow::Result<std::process::Output> {
+    let out = spawn_blocking(move || -> anyhow::Result<(std::process::ExitStatus, String)> {
         let mut child = std::process::Command::new("yt-dlp")
             // Prefer a single mp4 file (best video + best audio merged);
             // fall back to best single-file mp4, then best single-file format.
@@ -171,40 +177,55 @@ async fn yt_download_file(
         let tx_clone2 = tx_clone;
         let reader = std::thread::spawn(move || {
             use std::io::{BufRead, BufReader};
+            let mut last_meaningful = String::new();
             let s = BufReader::new(stderr);
             for line in s.lines() {
                 let line = line.unwrap_or_default();
-                if line.trim().is_empty() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
                     continue;
                 }
+                last_meaningful = trimmed.to_string();
                 let _ = tx_clone2.send(line);
             }
             let o = BufReader::new(stdout);
             for line in o.lines() {
                 let line = line.unwrap_or_default();
-                if line.trim().is_empty() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
                     continue;
                 }
+                last_meaningful = trimmed.to_string();
                 let _ = tx_clone2.send(line);
             }
+            last_meaningful
         });
         let status = handle.lock().unwrap().as_mut().unwrap().wait().context("yt-dlp download")?;
-        let _ = reader.join();
+        let last_meaningful = reader.join().unwrap_or_default();
         cancel::drop(job_id);
-        Ok(std::process::Output {
-            status,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        })
+        Ok((status, last_meaningful))
     })
     .await
     .map_err(|e| anyhow::anyhow!("yt-dlp spawn: {e}"))?;
-    let out = out?;
+    let (status, last_meaningful) = out?;
     done.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = drain_task.await;
 
-    if !out.status.success() {
-        return Err(anyhow::anyhow!("yt-dlp download failed"));
+    if !status.success() {
+        // A friendly message for the most common failure — the browser can't
+        // run YouTube's JS-challenge runtime (no deno/node in the container).
+        if last_meaningful.contains("No supported JavaScript runtime") {
+            return Err(anyhow::anyhow!(
+                "yt-dlp download failed: YouTube needs a JavaScript runtime (deno/node) — install one in the container or pass --js-runtimes"
+            ));
+        }
+        let detail = last_meaningful.trim().to_string();
+        let detail = if detail.is_empty() {
+            "unknown".to_string()
+        } else {
+            detail.chars().take(400).collect()
+        };
+        return Err(anyhow::anyhow!(format!("yt-dlp download failed: {detail}")));
     }
 
     // Find the downloaded file.
@@ -545,10 +566,7 @@ pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<I
 pub fn recover_stale_downloads(state: &AppState) {
     let download_dir = {
         let cfg = state.config.lock().unwrap();
-        match &*cfg {
-            Some(c) => Some(PathBuf::from(&c.youtube_download_dir)),
-            None => None,
-        }
+        (*cfg).as_ref().map(|c| PathBuf::from(&c.youtube_download_dir))
     };
     let Some(dir) = download_dir else { return };
     let Ok(entries) = std::fs::read_dir(&dir) else { return };
