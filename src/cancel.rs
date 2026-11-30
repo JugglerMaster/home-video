@@ -2,8 +2,9 @@
 // so the `/api/queue/jobs/:id/cancel` endpoint can kill them mid-download.
 
 use std::collections::HashMap;
-use std::process::Child;
+use std::process::{Child, ExitStatus};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 /// Handles to in-flight child processes keyed by job id.
 struct Store {
@@ -53,4 +54,80 @@ pub fn kill(job_id: u64) -> bool {
     // ignore the error (the child may have already exited or been killed)
     let _ = child.kill();
     true
+}
+
+/// Wait for a registered child without holding its handle for the process's
+/// lifetime. `kill()` needs brief access to the same handle; waiting while
+/// holding it deadlocks cancellation and blocks the Tokio worker running the
+/// cancel endpoint.
+pub fn wait_registered(handle: &Arc<Mutex<Option<Child>>>) -> std::io::Result<ExitStatus> {
+    loop {
+        let status = {
+            let mut guard = handle.lock().unwrap();
+            let child = guard.as_mut().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "child is no longer registered",
+                )
+            })?;
+            let status = child.try_wait()?;
+            if status.is_some() {
+                guard.take();
+            }
+            status
+        };
+        if let Some(status) = status {
+            return Ok(status);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn kill_returns_while_conversion_wait_is_in_progress() {
+        let job_id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let child = Command::new("sleep").arg("5").spawn().expect("spawn sleep");
+        let handle = register(job_id, child);
+
+        // Mirror hls(): the worker waits on the registered child while cancel
+        // needs to reach the same handle.
+        let waiter_handle = handle.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            wait_registered(&waiter_handle).unwrap()
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker should hold the child handle");
+
+        let (killed_tx, killed_rx) = mpsc::channel();
+        let killer = thread::spawn(move || {
+            let killed = kill(job_id);
+            killed_tx.send(killed).unwrap();
+        });
+        let killed = killed_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("cancel must not block behind the conversion's child wait");
+        assert!(killed, "cancel should report that it killed the child");
+
+        let status = waiter.join().unwrap();
+        assert!(
+            !status.success(),
+            "killed child should not exit successfully"
+        );
+        killer.join().unwrap();
+        drop(job_id);
+    }
 }

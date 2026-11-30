@@ -200,7 +200,7 @@ async fn yt_download_file(
             }
             last_meaningful
         });
-        let status = handle.lock().unwrap().as_mut().unwrap().wait().context("yt-dlp download")?;
+        let status = cancel::wait_registered(&handle).context("yt-dlp download")?;
         let last_meaningful = reader.join().unwrap_or_default();
         cancel::drop(job_id);
         Ok((status, last_meaningful))

@@ -449,13 +449,7 @@ pub fn hls(
     });
     let reader_status = match &mut child_holder {
         ChildHolder::Local(c) => c.wait().context("ffmpeg hls")?,
-        ChildHolder::Registered(h) => {
-            let mut guard = h.lock().unwrap();
-            let child = guard.as_mut().unwrap();
-            let s = child.wait().context("ffmpeg hls")?;
-            let _ = guard.take();
-            s
-        }
+        ChildHolder::Registered(h) => cancel::wait_registered(h).context("ffmpeg hls")?,
     };
     if let Some(j) = job_id {
         cancel::drop(j);
