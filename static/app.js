@@ -1444,6 +1444,9 @@ function init() {
             }
             return r.json();
         }).then(function (j) {
+            // The 409-confirm path resolves the inner queueImport, whose
+            // own finally/message handling already ran — nothing to do here.
+            if (!j || typeof j !== "object") return;
             const n = (j.jobs || []).length;
             msgEl.textContent = n > 0 ? "Added to the queue (" + n + " video(s))." : "No videos returned.";
             msgEl.className = "success";
