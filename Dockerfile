@@ -29,9 +29,12 @@ RUN apt-get update \
     && curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp \
         -o /usr/local/bin/yt-dlp \
     && chmod +x /usr/local/bin/yt-dlp \
-    && curl -fsSL https://deno.land/x/install@v0.3.3/install.sh | sh -s deno --no-modify-env -y \
-    && cp /root/.deno/bin/deno /usr/local/bin/deno \
-    && chmod +x /usr/local/bin/deno
+    && DENO_VERSION=$(curl -fsSL https://dl.deno.land/release-latest.txt) \
+    && curl -fsSL -o /tmp/deno.zip "https://dl.deno.land/release/${DENO_VERSION}/deno-x86_64-unknown-linux-gnu.zip" \
+    && unzip -o /tmp/deno.zip -d /tmp/deno-bin \
+    && mv /tmp/deno-bin/deno /usr/local/bin/deno \
+    && chmod +x /usr/local/bin/deno \
+    && rm -rf /tmp/deno-bin /tmp/deno.zip
 
 WORKDIR /app
 COPY --from=builder /build/target/release/home-video ./home-video
