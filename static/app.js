@@ -437,54 +437,78 @@ function loadQueue() {
 // -------------------------------------------------------------------------------
 
 function loadConversionQueue() {
-    fetchJson("/api/queue/jobs").then(function (j) {
-        const jobs = j.jobs || [];
-        renderConversionQueue(jobs);
+    fetchJson("/api/notifications").then(function (payload) {
+        const inFlight = (payload && payload.in_flight) || [];
+        const notifications = (payload && payload.notifications) || [];
+        renderConversionQueue(inFlight, notifications);
     }).catch(function () {
-        renderConversionQueue([]);
+        renderConversionQueue([], []);
     });
 }
 
-// Dismissed entries — in-memory for the session; a dismiss just filters the
-// entry from the view. Re-loading the page restores it.
-const hiddenQueueKeys = new Set();
+// The server persists done-dismissals server-side; the client renders rows
+// as returned (dismissed done rows are excluded by the server).
 
-function renderConversionQueue(jobs) {
+function renderConversionQueue(inFlight, notifications) {
     const list = document.getElementById("conversion-queue-list");
     const empty = document.getElementById("queue-empty");
     if (!list || !empty) return;
-    if (jobs.length === 0) {
-        empty.style.display = "";
-        list.innerHTML = "";
-        return;
-    }
-    empty.style.display = "none";
 
-    // Filter out dismissed jobs for this session.
-    jobs = jobs.filter(function (j) {
-        const key = j.video_id ? "v" + j.video_id : (j.id ? "j" + j.id : null);
-        return !key || !hiddenQueueKeys.has(key);
+    // Merge in-flight entries (Downloading/Converting) and notification rows.
+    const items = [];
+    inFlight.forEach(function (j) {
+        items.push({
+            kind: "in_flight",
+            id: j.id,
+            video_id: j.video_id,
+            job_id: j.id,
+            title: j.title,
+            url: j.url,
+            status: j.status,
+            progress_text: j.progress_text,
+            progress_pct: j.progress_pct,
+            error: j.error,
+            source_exists: j.source_exists,
+            source_path: j.source_path,
+        });
     });
-    if (jobs.length === 0) {
-        list.innerHTML = "";
+    (notifications || []).forEach(function (r) {
+        items.push({
+            kind: r.kind, // done | failed | cancelled | ...
+            id: r.id,
+            video_id: r.video_id,
+            job_id: r.job_id,
+            title: r.title,
+            status: r.kind,
+            progress_text: null,
+            progress_pct: null,
+            error: r.error,
+            source_exists: r.source_exists,
+            source_path: r.source_path,
+            playable: r.playable,
+            dismissed: r.dismissed,
+        });
+    });
+
+    if (items.length === 0) {
         empty.style.display = "";
+        list.innerHTML = "";
         return;
     }
     empty.style.display = "none";
 
-    // Downloading / converting / failed / done render differently.
-    list.innerHTML = jobs.map(function (j) {
-        const status = (j.status || "unknown").toLowerCase();
+    list.innerHTML = items.map(function (item) {
+        const isInflight = item.kind === "in_flight";
+        const status = (item.status || "unknown").toLowerCase();
         const isDownloading = status === "downloading";
         const isConverting = status === "converting";
-        const isFailed = status === "failed";
-        const isDone = status === "done";
-        const isCancelled = status === "cancelled";
-        const isInflight = isDownloading || isConverting;
+        const isFailed = item.kind === "failed" || (status === "failed");
+        const isCancelled = item.kind === "cancelled" || (status === "cancelled");
+        const isDone = item.kind === "done" || (status === "done");
+        const isDoneKind = item.kind === "done";
 
-        const pct = (typeof j.progress_pct === "number") ? Math.round(j.progress_pct) : null;
-        const raw = j.progress_text ? esc(j.progress_text) : "";
-        const version = isFailed ? (esc(j.error || "failed")) : null;
+        const pct = (typeof item.progress_pct === "number") ? Math.round(item.progress_pct) : null;
+        const raw = item.progress_text ? esc(item.progress_text) : "";
 
         const phase = isCancelled
             ? "Cancelled"
@@ -497,56 +521,67 @@ function renderConversionQueue(jobs) {
                         : isFailed
                             ? "Failed"
                             : status;
-        const phaseColor = isDone ? "done" : (isFailed ? "failed" : (isCancelled ? "cancelled" : (isInflight ? "inflight" : "unknown")));
+        const phaseColor = isDoneKind ? "done" : (isFailed ? "failed" : (isCancelled ? "cancelled" : (isInflight ? "inflight" : "unknown")));
 
-        const retryBtn = isCancelled && session.authenticated
-            ? " <button class='small-btn' data-retry-video='" + j.video_id + "' data-retry-job='" + (j.id || "") + "'>Retry</button>"
-            : isFailed
-                ? (j.source_exists === false
-                    ? " <span class='cq-retry-note'>missing source — cannot retry</span> <button class='small-btn cq-remove' data-remove-job='" + (j.id || "") + "'>Remove</button>"
-                    : " <button class='small-btn' data-retry-video='" + j.video_id + "' data-retry-job='" + (j.id || "") + "'>Retry</button>")
-                : "";
-
-        const cancelBtn = isInflight && session.authenticated
-            ? " <button class='small-btn cq-cancel' data-cancel-job='" + (j.id || "") + "'>Cancel</button>"
+        // Retry — only for failed/cancelled rows, with a Retry button.
+        const hasRetry = (item.video_id && item.video_id > 0) || (item.job_id && item.job_id > 0);
+        const retryBtn = (isFailed || isCancelled) && session.authenticated && hasRetry
+            ? " <button class='small-btn' data-retry-video='" + (item.video_id || "") + "' data-retry-job='" + (item.job_id || "") + "' data-retry-notification='" + item.id + "'>Retry</button>"
             : "";
 
-        // Dismiss — hide this job from the session view (done/cancelled/failed).
-        // Failed-with-source also still offers Retry; the missing-source case
-        // keeps only Remove (backend cleanup), not Dismiss.
-        const dismissBtn = !isInflight && session.authenticated && !(isFailed && j.source_exists === false)
-            ? " <button class='small-btn cq-dismiss' data-dismiss-key='" + (j.video_id ? "v" + j.video_id : (j.id ? "j" + j.id : "")) + "' title='Dismiss this job from the queue'>Dismiss</button>"
+        // Delete — a destructive, confirm-before-delete action for failed/cancelled
+        // rows (the same full-removal from Admin delete). Notifications rows carry id.
+        const deleteBtn = (isFailed || isCancelled) && session.authenticated
+            ? " <button class='small-btn cq-delete' data-delete-notification='" + item.id + "' title='Delete permanently (full cleanup)'>Delete</button>"
+            : "";
+
+        const cancelBtn = isInflight && session.authenticated
+            ? " <button class='small-btn cq-cancel' data-cancel-job='" + (item.job_id || "") + "'>Cancel</button>"
+            : "";
+
+        const dismissBtn = isDoneKind && session.authenticated
+            ? " <button class='small-btn cq-dismiss' data-dismiss-notification='" + item.id + "' title='Dismiss this done notification'>Dismiss</button>"
             : "";
 
         const bar = isInflight
             ? "<div class='cq-bar'><div class='cq-bar-fill' style='width:" + (pct || 0) + "%'></div></div>"
             : "";
 
-        return "<li class='cq-item' data-job-id='" + (j.id || j.video_id || "") + "'>" +
-            "<span class='cq-title'>" + esc(j.title || "(untitled)") + "</span>" +
+        return "<li class='cq-item' data-job-id='" + (item.video_id || item.job_id || "") + "'>" +
+            "<span class='cq-title'>" + esc(item.title || "(untitled)") + "</span>" +
             "<span class='cq-status cq-" + phaseColor + "'>" + esc(phase) + "</span>" +
             bar +
             (raw ? "<div class='cq-progress'>" + raw + "</div>" : "") +
-            (isFailed && version ? "<div class='cq-error'>" + version + "</div>" : "") +
+            (isFailed && item.error ? "<div class='cq-error'>" + esc(item.error) + "</div>" : "") +
             retryBtn +
+            deleteBtn +
             cancelBtn +
             dismissBtn +
         "</li>";
     }).join("");
 
-    // Retry — in-memory job (via /api/queue/jobs/:id/retry) takes priority,
-    // otherwise fall back to the video-level retry endpoint.
-    list.querySelectorAll("[data-retry-video]").forEach(function (btn) {
+    // Retry — video-backed retry goes through /api/videos/:id/retry-conversion;
+    // orphan jobs go through /api/queue/jobs/:id/retry. For video rows that are
+    // orphan-keyed (stale/cancelled-orphan), fall through to the queue endpoint.
+    list.querySelectorAll("[data-retry-video], [data-retry-job]").forEach(function (btn) {
         btn.addEventListener("click", function () {
             const jobId = btn.dataset.retryJob;
             const vid = parseInt(btn.dataset.retryVideo, 10);
+            const notifId = parseInt(btn.dataset.retryNotification, 10);
             btn.disabled = true;
             let url;
             if (jobId) {
                 url = "/api/queue/jobs/" + jobId + "/retry";
-            } else {
+            } else if (vid && !isNaN(vid) && vid > 0) {
+                // Video-backed row — direct retry against the video. The queue
+                // path is used only when a job_id is present (orphan job).
                 url = "/api/videos/" + vid + "/retry-conversion";
+            } else if (notifId) {
+                // Orphan notification with no in-memory job — fall back to the
+                // queue-jobs endpoint via the job id (if any).
+                url = jobId ? "/api/queue/jobs/" + jobId + "/retry" : "";
             }
+            if (!url) { return; }
             fetch(url, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
@@ -559,12 +594,43 @@ function renderConversionQueue(jobs) {
         });
     });
 
-    // Cancel — kill the in-flight yt-dlp / ffmpeg child and mark the job
-    // Cancelled. The endpoint is admin-only; hide the button otherwise.
+    // Delete — permanent notification removal (admin).
+    list.querySelectorAll("[data-delete-notification]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            const notifId = parseInt(btn.dataset.deleteNotification, 10);
+            const item = items.find(function (x) { return x.id === notifId; });
+            if (!item) return;
+            const confirmMsg = "Delete the notification for " + item.title + "?\n\n" +
+                "This permanently removes the video and its generated artifacts (or the orphan notification and its files).";
+            if (!confirm(confirmMsg)) return;
+            btn.disabled = true;
+            fetch("/api/notifications/" + notifId, {
+                method: "DELETE",
+                headers: { "Content-Type": "application/json" },
+                body: "{}"
+            }).then(function (r) {
+                return r.ok ? r.json() : { error: "HTTP " + r.status };
+            }).then(function (d) {
+                if (d && d.error) {
+                    alert("Delete failed: " + d.error);
+                    btn.disabled = false;
+                    return;
+                }
+                loadConversionQueue();
+                if (typeof renderLibrary === "function") renderLibrary();
+                if (typeof loadQueue === "function") loadQueue();
+            }).catch(function () {
+                alert("Delete failed: Network error");
+                btn.disabled = false;
+            });
+        });
+    });
+
+    // Cancel — drop the in-flight job.
     list.querySelectorAll("[data-cancel-job]").forEach(function (btn) {
         btn.addEventListener("click", function () {
             const jobId = btn.dataset.cancelJob;
-            if (!jobId) return;
+            if (!jobId || !jobId.match(/^[0-9]+$/)) return;
             btn.disabled = true;
             fetch("/api/queue/jobs/" + jobId + "/cancel", {
                 method: "POST",
@@ -578,34 +644,31 @@ function renderConversionQueue(jobs) {
         });
     });
 
-    // Remove — drop an orphaned in-memory job (no source) from the queue.
-    list.querySelectorAll("[data-remove-job]").forEach(function (btn) {
+    // Dismiss — done-only: persist server-side; survives refreshes.
+    list.querySelectorAll("[data-dismiss-notification]").forEach(function (btn) {
         btn.addEventListener("click", function () {
-            const jobId = btn.dataset.removeJob;
-            if (!jobId) return;
+            const notifId = btn.dataset.dismissNotification;
+            if (!notifId) return;
             btn.disabled = true;
-            fetch("/api/queue/jobs/" + jobId, {
-                method: "DELETE",
+            fetch("/api/notifications/" + notifId + "/dismiss", {
+                method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: "{}"
-            }).then(function () {
+            }).then(function (r) {
+                return r.ok ? r.json() : { error: "HTTP " + r.status };
+            }).then(function (d) {
+                if (d && d.error) {
+                    alert("Dismiss failed: " + d.error);
+                    btn.disabled = false;
+                    return;
+                }
+                btn.classList.add("cq-dismiss");
                 loadConversionQueue();
             }).catch(function () {
                 btn.disabled = false;
             });
         });
     });
-
-    // Dismiss — hide a completed job from the current session view.
-    list.querySelectorAll("[data-dismiss-key]").forEach(function (btn) {
-        btn.addEventListener("click", function () {
-            const key = btn.dataset.dismissKey;
-            if (!key) return;
-            hiddenQueueKeys.add(key);
-            loadConversionQueue();
-        });
-    });
-
 }
 
 // Auto-refresh the queue while it has active jobs — re-fetch every 4s only
@@ -1259,30 +1322,38 @@ function saveSettings(payload, errorElId) {
 // ---------------------------------------------------------------------------
 
 function pollConversions() {
-    Promise.all([
-        fetch("/api/conversions").then(function (r) { return r.ok ? r.json() : { count: 0, items: [] }; }),
-        fetch("/api/unplayable").then(function (r) { return r.ok ? r.json() : { count: 0, items: [] }; }),
-    ]).then(function ([inflight, unplayable]) {
+    fetchJson("/api/notifications").then(function (payload) {
         const banner = document.getElementById("conversion-banner");
+        const inFlight = (payload && payload.in_flight) || [];
+        const notifications = (payload && payload.notifications) || [];
+
+        // The banner surfaces in-flight work + the failed/cancelled rows.
+        // Done rows are intentionally absent — the done notification lives in
+        // the queue page (and can be dismissed from there).
+        const failed = notifications.filter(function (r) {
+            return r.kind === "failed" || r.kind === "cancelled";
+        });
+
         const parts = [];
-        if (inflight.count > 0) {
-            const titles = inflight.items.slice(0, 5).map(function (i) { return esc(i.title); }).join(", ");
-            const extra = inflight.count > 5 ? " + " + (inflight.count - 5) + " more" : "";
-            parts.push("<div class='queue-line'><span class='queue-inflight'>Converting " + inflight.count + " video(s): " + titles + extra + "</span></div>");
+        if (inFlight.length > 0) {
+            const titles = inFlight.slice(0, 5).map(function (i) { return esc(i.title || "(untitled)"); }).join(", ");
+            const extra = inFlight.length > 5 ? " + " + (inFlight.length - 5) + " more" : "";
+            parts.push("<div class='queue-line'><span class='queue-inflight'>Converting " + inFlight.length + " video(s): " + titles + extra + "</span></div>");
         }
-        if (unplayable.count > 0) {
-            parts.push("<div class='queue-line queue-failed-head'>Failed conversion" + (unplayable.count > 1 ? " (" + unplayable.count + ")" : "") + ":</div>");
-            unplayable.items.forEach(function (item) {
+        if (failed.length > 0) {
+            parts.push("<div class='queue-line queue-failed-head'>Failed / cancelled conversion" + (failed.length > 1 ? " (" + failed.length + ")" : "") + ":</div>");
+            failed.forEach(function (item) {
                 const deleteBtn = session.authenticated
-                    ? "<button class='small-btn queue-delete' data-delete-failed='" + item.video_id + "' title='Delete the failed video'>Delete</button>"
+                    ? "<button class='small-btn queue-delete' data-delete-failed='" + item.id + "' title='Delete the failed video permanently'>Delete</button>"
                     : "<span class='queue-delete-hint'>(not signed in)</span>";
-                const retryBtn = session.authenticated
-                    ? "<button class='small-btn queue-retry' data-retry-failed='" + item.video_id + "' title='Re-run conversion for this video'>Retry</button>"
+                const hasRetry = (item.video_id && item.video_id > 0) || (item.job_id && item.job_id > 0);
+                const retryBtn = session.authenticated && hasRetry
+                    ? "<button class='small-btn queue-retry' data-retry-failed='" + item.id + "' title='Re-run conversion for this video'>Retry</button>"
                     : "";
                 parts.push(
                     "<div class='queue-failed-item'>" +
-                        "<span class='queue-failed-title'>" + esc(item.title) + "</span>" +
-                        "<span class='sub'>" + formatDuration(item.duration) + "</span>" +
+                        "<span class='queue-failed-title'>" + esc(item.title || "(untitled)") + "</span>" +
+                        "<span class='sub'>" + (item.kind === "cancelled" ? "Cancelled" : "Failed") + "</span>" +
                         retryBtn +
                         deleteBtn +
                     "</div>"
@@ -1297,9 +1368,20 @@ function pollConversions() {
             banner.innerHTML = parts.join("");
             banner.querySelectorAll("[data-retry-failed]").forEach(function (btn) {
                 btn.addEventListener("click", function () {
-                    const id = parseInt(btn.dataset.retryFailed);
+                    const notifId = parseInt(btn.dataset.retryFailed, 10);
+                    const item = failed.find(function (x) { return x.id === notifId; });
+                    if (!item) return;
                     btn.disabled = true;
-                    fetch("/api/videos/" + id + "/retry-conversion", { method: "POST" }).then(function (r) {
+                    let url;
+                    if (item.video_id) {
+                        url = "/api/videos/" + item.video_id + "/retry-conversion";
+                    } else if (item.job_id) {
+                        url = "/api/queue/jobs/" + item.job_id + "/retry";
+                    } else {
+                        btn.disabled = false;
+                        return;
+                    }
+                    fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).then(function (r) {
                         return r.ok ? r.json() : { error: "HTTP " + r.status };
                     }).then(function (d) {
                         if (d && d.error) {
@@ -1317,13 +1399,13 @@ function pollConversions() {
             });
             banner.querySelectorAll("[data-delete-failed]").forEach(function (btn) {
                 btn.addEventListener("click", function () {
-                    const id = parseInt(btn.dataset.deleteFailed);
-                    const item = unplayable.items.find(function (x) { return x.video_id === id; });
+                    const notifId = parseInt(btn.dataset.deleteFailed, 10);
+                    const item = failed.find(function (x) { return x.id === notifId; });
                     if (!item) return;
-                    const confirmMsg = "Delete the failed video \"" + item.title + "\"? This removes the video, its DB row, and all generated artifacts.";
+                    const confirmMsg = "Delete the failed video \"" + item.title + "\"?\n\nThis removes the video, its DB row, and all generated artifacts.";
                     if (!confirm(confirmMsg)) return;
                     btn.disabled = true;
-                    fetch("/api/videos/" + id, { method: "DELETE" }).then(function (r) {
+                    fetch("/api/notifications/" + notifId, { method: "DELETE" }).then(function (r) {
                         return r.ok ? r.json() : { error: "HTTP " + r.status };
                     }).then(function (d) {
                         if (d && d.error) {
@@ -1346,7 +1428,6 @@ function pollConversions() {
     });
 }
 
-// ---------------------------------------------------------------------------
 // Fullscreen
 // ---------------------------------------------------------------------------
 

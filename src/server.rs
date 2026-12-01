@@ -668,6 +668,7 @@ async fn retry_conversion_post(
             status: queue::JobStatus::Converting,
             progress_text: None,
             progress_pct: None,
+            subdir: None,
             error: None,
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -1070,8 +1071,14 @@ async fn retry_import_job(
 }
 
 /// POST /api/queue/jobs/:id/cancel - kill the in-flight yt-dlp/ffmpeg child
-/// and mark the job as cancelled (admin-only). The job is NOT removed from the
-/// store - it remains visible as "cancelled" so the user sees what happened.
+/// and mark the job as cancelled (admin-only).
+///
+/// Notification behavior:
+/// - If the job left files on disk (source mp4, or .part/.ytdl leftovers),
+///   the job is marked cancelled in the store and a durable notification row
+///   is upserted (kind=cancelled). The UI shows Retry/Delete for the row.
+/// - If nothing is on disk, the job disappears entirely (no row, no store
+///   entry).
 async fn cancel_queue_job(
     State(state): State<AppState>,
     PathExtract(id): PathExtract<u64>,
@@ -1080,19 +1087,49 @@ async fn cancel_queue_job(
     if !is_authenticated(&state, &req) {
         return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
     }
-    let exists = {
+    let job = {
         let queue = state.queue.lock().unwrap();
-        queue.get(id).is_some()
+        queue.get(id)
     };
-    if !exists {
+    let Some(job) = job else {
         return json_response(StatusCode::NOT_FOUND, json!({"error": "job not found"}));
-    }
+    };
 
     // Kill the in-flight child if there is one (downloading or converting).
     let killed = crate::cancel::kill(id);
 
-    // Mark the job as cancelled (the background task may also overwrite this
-    // state after the child is killed - see the outcome handler).
+    // Detect on-disk files. The source mp4 (if downloaded) is the primary
+    // marker; on-disk .part/.ytdl files count too — they are the evidence that
+    // the job left something behind.
+    let mp4_exists = job
+        .source_path
+        .as_ref()
+        .map(|p| p.exists())
+        .unwrap_or(false);
+
+    // Build the orphan source_path (.part/.ytdl) from the job's subdir — the
+    // video-backed cancel keeps the mp4 path; the orphaned case tracks the
+    // leftover .part file so it stays visible and can be deleted.
+    let orphan_part_file: Option<std::path::PathBuf> = job.subdir.as_ref().and_then(|subdir| {
+        std::fs::read_dir(subdir)
+            .ok()
+            .and_then(|entries| {
+                entries.filter_map(|e| e.ok()).find_map(|e| {
+                    let p = e.path();
+                    let ext = p.extension().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    if ext == "part" || ext == "ytdl" {
+                        Some(p)
+                    } else {
+                        None
+                    }
+                })
+            })
+    });
+
+    let files_exist = mp4_exists || orphan_part_file.is_some();
+
+    // Mark the job as cancelled in the store and drop any in-flight UI
+    // progress.
     let updated = {
         let mut queue = state.queue.lock().unwrap();
         queue.update(id, |j| {
@@ -1102,6 +1139,74 @@ async fn cancel_queue_job(
             j.error = Some("cancelled".to_string());
         })
     };
+
+    // Cancelled jobs with nothing on disk vanish: drop the job and any stale
+    // row. Cancelled jobs with files leave a durable row.
+    if !files_exist {
+        let mut queue = state.queue.lock().unwrap();
+        queue.remove(id);
+        // Drop any stale notification row for this job id.
+        let db_guard = state.db.lock().unwrap();
+        if let Some(db) = db_guard.as_ref() {
+            let _ = db.delete_notification_for_job(id);
+        }
+        return json_response(
+            StatusCode::OK,
+            json!({"ok": true, "killed": killed, "job": updated.map(|_| ()), "gone": true}),
+        );
+    }
+
+    // Orphan .part files in the job's subdir are debris from an interrupted
+    // or cancelled download — remove them if we have a video backing this
+    // job (the mp4 is kept regardless).
+    if let Some(subdir) = job.subdir.as_ref() {
+        if job.video_id.is_some() {
+            if let Ok(entries) = std::fs::read_dir(subdir) {
+                for entry in entries {
+                    let Ok(entry) = entry else { continue };
+                    let path = entry.path();
+                    let ext = path.extension().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    if ext == "part" || ext == "ytdl" {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
+        }
+    }
+
+    // Create (or refresh) the notification row.
+    let db_guard = state.db.lock().unwrap();
+    if let Some(db) = db_guard.as_ref() {
+        if let Some(vid) = job.video_id {
+            let title = job.title.clone();
+            let source_path = if mp4_exists {
+                job.source_path.as_ref().map(|p| p.display().to_string())
+            } else {
+                None
+            };
+            let _ = db.upsert_notification(
+                Some(vid),
+                None,
+                "cancelled",
+                &title,
+                Some("cancelled"),
+                source_path.as_deref(),
+                mp4_exists,
+                false,
+            );
+        } else if let Some(part_file) = orphan_part_file {
+            // Orphaned cancel with a .part leftover — durable orphan row.
+            let part_str = part_file.display().to_string();
+            let _ = db.upsert_notification_by_source_path(
+                &part_str,
+                "cancelled",
+                job.title.as_str(),
+                Some("cancelled"),
+                true,
+                false,
+            );
+        }
+    }
 
     json_response(
         StatusCode::OK,
@@ -1155,6 +1260,19 @@ async fn delete_queue_job(
         let _ = std::fs::remove_dir_all(data_dir.join("hls").join(format!("{vid}")));
         let _ = std::fs::remove_file(data_dir.join("thumbnails").join(format!("{vid}.jpg")));
         let _ = std::fs::remove_file(data_dir.join("audio").join(format!("{vid}.m4a")));
+    }
+
+    // Drop any leftover notification row for this job (orphan rows keyed by
+    // job_id). Video-backed rows are handled by cleanup::delete_video_by_id.
+    {
+        let db_guard = state.db.lock().unwrap();
+        if let Some(db) = db_guard.as_ref() {
+            let _ = db.delete_notification_for_job(id);
+            if let Some(src) = job.source_path.as_ref() {
+                let part = src.to_string_lossy().to_string();
+                let _ = db.delete_notification_for_source_path(&part);
+            }
+        }
     }
 
     // Drop the job from the in-memory store.
@@ -1784,6 +1902,277 @@ async fn list_unplayable(State(state): State<AppState>, _req: Request<Body>) -> 
     )
 }
 
+/// Server-side notification source of truth.
+///
+/// Ensures one notification row exists per video under the configured
+/// `youtube_download_dir`, computing it fresh from the on-disk/DB state:
+///   - playable → kind "done", source_exists = false
+///   - unplayable → kind "failed", source_exists = (source file present)
+///
+/// Idempotent — the upsert in `db.rs` keeps dismissal across refreshes and
+/// keeps the done dismissal permanent, while failed rows are never dismissed.
+fn ensure_notification_rows(state: &AppState) {
+    let cfg_opt = {
+        let guard = state.config.lock().unwrap();
+        (*guard).clone()
+    };
+    let Some(cfg) = cfg_opt else { return };
+    let youtube_dir = std::path::Path::new(&cfg.youtube_download_dir);
+    let db_guard = state.db.lock().unwrap();
+    let Some(db) = db_guard.as_ref() else { return };
+    let videos = db
+        .get_videos_sorted("created", "desc")
+        .unwrap_or_default();
+    for v in videos.iter() {
+        let path = std::path::PathBuf::from(&v.path);
+        if !path.starts_with(youtube_dir) {
+            continue;
+        }
+        let playable = !v.hls_m3u8.is_empty();
+
+        // Preserve the cancelled kind — cancelled rows are always visible
+        // and never converted to a done/failed row by the refresh.
+        if let Ok(Some(existing)) = db.notification_for_video(v.id) {
+            if existing.kind == "cancelled" {
+                continue;
+            }
+        }
+        let source_path = path.clone();
+        let source_exists = source_path.exists();
+        let kind = if playable { "done" } else { "failed" };
+        let source_path_str = if source_exists {
+            Some(v.path.as_str())
+        } else {
+            None
+        };
+        let error = if playable {
+            None
+        } else {
+            Some("conversion failed — video kept in DB as unplayable".to_string())
+        };
+        let _ = db.upsert_notification(
+            Some(v.id),
+            None,
+            kind,
+            &v.title,
+            error.as_deref(),
+            source_path_str,
+            source_exists,
+            playable,
+        );
+    }
+}
+
+/// GET /api/notifications → the unified notification list for both surfaces
+/// (banner + queue page).
+///
+/// Shape: `{ "in_flight": [...live in-memory jobs...], "notifications": [...] }`
+///   - `in_flight` — in-memory jobs that are actively Downloading/Converting
+///     (live progress; NOT in the DB).
+///   - `notifications` — DB-backed rows. done rows are included only when the
+///     user has not dismissed them yet; failed/cancelled rows are always
+///     visible (never dismissed).
+///
+/// Public (status/progress only).
+async fn list_notifications(State(state): State<AppState>, _req: Request<Body>) -> Response {
+    ensure_notification_rows(&state);
+    let live_jobs: Vec<queue::Job> = state.queue.lock().unwrap().list();
+    let inflight_jobs: Vec<&queue::Job> = live_jobs
+        .iter()
+        .filter(|j| j.status == queue::JobStatus::Downloading || j.status == queue::JobStatus::Converting)
+        .collect();
+
+    let notifications: Vec<serde_json::Value> = {
+        let db_guard = state.db.lock().unwrap();
+        match &*db_guard {
+            Some(db) => match db.list_notifications() {
+                Ok(rows) => rows
+                    .iter()
+                    .filter(|r| {
+                        let done_dismissal = r.dismissed_at.as_ref().is_some() && r.kind == "done";
+                        // Done rows stay visible only if not dismissed.
+                        // Failed/cancelled rows are always visible and never
+                        // dismissed.
+                        !done_dismissal
+                    })
+                    .map(|r| {
+                        json!({
+                            "id": r.id,
+                            "kind": r.kind,
+                            "video_id": r.video_id,
+                            "job_id": r.job_id,
+                            "title": r.title,
+                            "error": r.error,
+                            "dismissed": r.dismissed_at.is_some(),
+                            "source_exists": r.source_exists,
+                            "playable": r.playable,
+                            "source_path": r.source_path,
+                            "created_at": r.created_at,
+                            "updated_at": r.updated_at,
+                        })
+                    })
+                    .collect(),
+                Err(e) => return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": e.to_string()}),
+                ),
+            },
+            None => return json_response(
+                StatusCode::FORBIDDEN,
+                json!({"error": "not configured"}),
+            ),
+        }
+    };
+
+    let inflight_list: Vec<serde_json::Value> = inflight_jobs
+        .iter()
+        .map(|j| {
+            let video_id = j.video_id;
+            let source_exists = j.source_path.as_ref().map(|p| p.exists()).unwrap_or(false);
+            let status = (*j).status.label().to_string();
+            json!({
+                "id": j.id,
+                "video_id": video_id,
+                "title": j.title,
+                "url": j.url,
+                "source_exists": source_exists,
+                "status": status,
+                "progress_text": j.progress_text,
+                "progress_pct": j.progress_pct,
+                "error": j.error,
+                "created_at": j.created_at,
+                "updated_at": j.updated_at,
+            })
+        })
+        .collect();
+
+    let inflight_count = inflight_list.len();
+    json_response(
+        StatusCode::OK,
+        json!({
+            "in_flight": inflight_list,
+            "notifications": notifications,
+            "in_flight_count": inflight_count,
+            "notifications_count": notifications.len(),
+        }),
+    )
+}
+
+/// POST /api/notifications/:id/dismiss — dismiss a "done" notification
+/// (done-only; dismissed_at is persisted server-side, so it survives
+/// refreshes). Other kinds are un-dismissable.
+async fn dismiss_notification(
+    State(state): State<AppState>,
+    PathExtract(id): PathExtract<u64>,
+    req: Request<Body>,
+) -> Response {
+    if !is_authenticated(&state, &req) {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
+    }
+    let db_guard = state.db.lock().unwrap();
+    let Some(db) = db_guard.as_ref() else {
+        return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}));
+    };
+    let row = db.list_notifications().ok().and_then(|rows| {
+        rows.iter().find(|r| r.id == id).cloned()
+    });
+    let Some(row) = row else {
+        return json_response(StatusCode::NOT_FOUND, json!({"error": "notification not found"}));
+    };
+    if row.kind != "done" {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "only done notifications can be dismissed"}),
+        );
+    }
+    match db.dismiss_done_notification(row.id) {
+        Ok(true) => json_response(StatusCode::OK, json!({"ok": true, "dismissed": true})),
+        Ok(false) => json_response(StatusCode::OK, json!({"ok": true, "dismissed": false})),
+        Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()})),
+    }
+}
+
+/// DELETE /api/notifications/:id — permanently remove a notification row.
+///
+/// - done kind — no deletion allowed (use dismiss).
+/// - failed/cancelled kind — full removal: video rows remove the video (and
+///   all artifacts); orphan rows drop the row and the source file.
+///
+/// Admin-only. Idempotent (missing files are silently skipped; a missing row
+/// is a 404).
+async fn delete_notification(
+    State(state): State<AppState>,
+    PathExtract(id): PathExtract<u64>,
+    req: Request<Body>,
+) -> Response {
+    if !is_authenticated(&state, &req) {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
+    }
+    let cfg = {
+        let guard = state.config.lock().unwrap();
+        match &*guard {
+            Some(c) => c.clone(),
+            None => return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"})),
+        }
+    };
+    let db_guard = state.db.lock().unwrap();
+    let Some(db) = db_guard.as_ref() else {
+        return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}));
+    };
+    let row = db
+        .list_notifications()
+        .ok()
+        .and_then(|rows| rows.iter().find(|r| r.id == id).cloned());
+    let Some(row) = row else {
+        return json_response(StatusCode::NOT_FOUND, json!({"error": "notification not found"}));
+    };
+    if row.kind == "done" {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "done notifications are dismissed, not deleted"}),
+        );
+    }
+    // Video-backed rows: full removal via cleanup::delete_video_by_id (also
+    // removes thumbnail, audio, HLS dir + the row + the notification row).
+    if let Some(vid) = row.video_id {
+        match cleanup::delete_video_by_id(&cfg, db, vid) {
+            Ok(_) => {
+                // Drop any in-memory queue job pointing at this video.
+                state.queue.lock().unwrap().remove_by_video_id(vid);
+                return json_response(StatusCode::OK, json!({"ok": true, "removed": 1}));
+            }
+            Err(cleanup::DeleteError::NotFound) => {
+                return json_response(StatusCode::NOT_FOUND, json!({"error": "video not found"}));
+            }
+            Err(e) => {
+                return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()}));
+            }
+        }
+    }
+    // Orphan row — drop the row and the source file (best-effort).
+    if let Some(path) = row.source_path.as_ref() {
+        let p = std::path::PathBuf::from(path);
+        if p.exists() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    // Drop the row only when it is not a video-backed one (that was deleted
+    // by cleanup::delete_video_by_id). Orphan rows are keyed by job_id.
+    if let Some(jid) = row.job_id {
+        let _ = db.delete_notification_for_job(jid);
+    }
+    // Also drop the in-memory job (if it exists).
+    let mut queue = state.queue.lock().unwrap();
+    if let Some(jid) = row.job_id {
+        queue.remove(jid);
+    }
+    // Orphan path: remove the row directly (video-backed rows are already gone).
+    if row.video_id.is_none() {
+        db.delete_notification_for_id(row.id).ok();
+    }
+    json_response(StatusCode::OK, json!({"ok": true, "removed": 1}))
+}
+
 /// GET /api/speakers → discovered UPnP renderers (Sonos in particular).
 /// Public read-only endpoint (the speaker list is harmless to show).
 async fn list_speakers(State(state): State<AppState>, _req: Request<Body>) -> Response {
@@ -2072,6 +2461,9 @@ fn build_router(state: AppState) -> Router {
         .route("/api/queue/jobs/:id/retry", post(retry_import_job))
         .route("/api/queue/jobs/:id/cancel", post(cancel_queue_job))
         .route("/api/queue/jobs/:id", delete(delete_queue_job))
+        .route("/api/notifications", get(list_notifications))
+        .route("/api/notifications/:id/dismiss", post(dismiss_notification))
+        .route("/api/notifications/:id", delete(delete_notification))
         .route(
             "/api/queue/:id",
             delete(remove_from_queue),

@@ -714,3 +714,11 @@ footer {
 .import-modal-actions button:hover { background: rgba(255,255,255,0.10); border-color: var(--accent); }
 .import-modal-actions .import-modal-cancel { background: transparent; color: var(--muted); text-align: center; }
 .import-modal-actions .import-modal-cancel:hover { color: var(--fg); background: rgba(255,255,255,0.10); }
+
+/* Queue notifications — dismiss/delete */
+.cq-dismiss { background: #1d6b1d; color: #fff; border: 1px solid #0d3d0d; }
+.cq-dismiss:hover { background: #2e8a2e; }
+.cq-delete { background: #b4231b; color: #fff; border: 1px solid #8c1815; }
+.cq-delete:hover { background: #d53625; }
+.cq-dismiss:disabled, .cq-delete:disabled { opacity: 0.5; cursor: not-allowed; }
+.queue-delete { padding: 2px 8px; font-size: 0.8rem; }

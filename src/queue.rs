@@ -54,6 +54,11 @@ pub struct Job {
     /// Percent of the current phase (download % during downloading, conversion %
     /// during converting), when the source duration is known.
     pub progress_pct: Option<f64>,
+    /// The subdir under the download dir where yt-dlp writes this job's
+    /// files (import_{ts}). Set at job creation. Used when the user cancels
+    /// the job to detect .part/.ytdl leftovers without re-scanning the
+    /// download root.
+    pub subdir: Option<PathBuf>,
     /// Error detail, when status is Failed.
     pub error: Option<String>,
     pub created_at: String,
@@ -111,6 +116,15 @@ impl Store {
         let pos = jobs.iter().position(|j| j.id == id)?;
         let job = jobs.remove(pos);
         Some(job)
+    }
+
+    /// Remove every job that points at the given `video_id`. Returns the
+    /// number of entries dropped.
+    pub fn remove_by_video_id(&mut self, video_id: u64) -> usize {
+        let mut jobs = self.jobs.lock().unwrap();
+        let before = jobs.len();
+        jobs.retain(|j| j.video_id != Some(video_id));
+        before - jobs.len()
     }
 }
 

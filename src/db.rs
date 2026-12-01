@@ -9,6 +9,7 @@
 use std::time::SystemTime;
 
 use rusqlite::{params, Connection};
+use serde::Serialize;
 
 /// The SQLite connection for home-video.
 pub struct Db {
@@ -43,6 +44,28 @@ fn now() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap();
     format!("{}.{}", t.as_secs(), t.subsec_millis())
+}
+
+/// One persisted notification row — the durable, server-side source of truth
+/// for "this import finished" / "this import failed" / "this import was
+/// cancelled" entries. Exactly one row per video (or per orphan job) is kept
+/// in `notifications`, so both notification surfaces (the banner and the
+/// Conversion Queue) can load the same list.
+#[derive(Clone, Debug, Serialize)]
+pub struct Notification {
+    pub id: u64,
+    pub video_id: Option<u64>,
+    pub job_id: Option<u64>,
+    /// "done" | "failed" | "cancelled"
+    pub kind: String,
+    pub title: String,
+    pub error: Option<String>,
+    pub dismissed_at: Option<String>,
+    pub source_path: Option<String>,
+    pub source_exists: bool,
+    pub playable: bool,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 /// A playlist as stored in the `playlists` table.
@@ -105,6 +128,19 @@ impl Db {
                 position   INTEGER NOT NULL,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (video_id) REFERENCES videos(id) ON DELETE CASCADE
+            ); CREATE TABLE IF NOT EXISTS notifications (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                video_id        INTEGER NULL,
+                job_id          INTEGER NULL,
+                kind            TEXT NOT NULL,
+                title           TEXT NOT NULL DEFAULT '',
+                error           TEXT,
+                dismissed_at    TEXT,
+                source_path     TEXT,
+                source_exists   INTEGER NOT NULL DEFAULT 0,
+                playable        INTEGER NOT NULL DEFAULT 0,
+                created_at      TEXT NOT NULL,
+                updated_at      TEXT NOT NULL
             );"#;
         self.conn.execute_batch(tables)?;
         // Migrate existing databases: add new columns if they are missing.
@@ -114,6 +150,15 @@ impl Db {
         // Create indexes (after migration, so existing DBs have the columns).
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_queue_video ON queue(video_id)", [])?;
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_favorite ON videos(favorite)", [])?;
+        // Notifications: one row per video (or per orphan job) so dismissal is
+        // persisted server-side and both notification surfaces load the same
+        // list. Partial unique indexes on video_id / job_id keep the rows
+        // unique per resource; rows with NULL references are not covered.
+        self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_video ON notifications(video_id) WHERE video_id IS NOT NULL", [])?;
+        self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_job ON notifications(job_id) WHERE job_id IS NOT NULL", [])?;
+        // Orphan rows are keyed by source_path so a stale .part/.ytdl file
+        // stays a single durable notification row across restarts.
+        self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_source ON notifications(source_path) WHERE source_path IS NOT NULL", [])?;
         // FTS5 virtual table (S4).
         self.conn.execute("DROP TABLE IF EXISTS videos_fts", [])?;
         self.conn.execute(
@@ -476,6 +521,257 @@ impl Db {
         self.conn.execute(
             "UPDATE videos SET hls_m3u8 = ?1, thumbnail_path = ?2, audio_path = ?3, updated_at = ?4 WHERE id = ?5",
             params![hls_m3u8, thumbnail_path, audio_path, now(), id],
+        )?;
+        Ok(())
+    }
+
+    /// Insert or update the notification row for a video (or orphan job).
+    ///
+    /// - If the row already exists for the target id, it is updated. The
+    ///   dismissal is preserved only while the row's kind is "done" (a fresh
+    ///   done notification that was previously dismissed stays hidden).
+    /// - When a failed/cancelled row is created (or re-created), dismissed_at
+    ///   is reset to NULL — failed/cancelled notifications are never
+    ///   dismissed.
+    ///
+    /// Returns the row id.
+    pub fn upsert_notification(
+        &self,
+        video_id: Option<u64>,
+        job_id: Option<u64>,
+        kind: &str,
+        title: &str,
+        error: Option<&str>,
+        source_path: Option<&str>,
+        source_exists: bool,
+        playable: bool,
+    ) -> anyhow::Result<u64> {
+        let existing = if let Some(vid) = video_id {
+            self.notification_for_video(vid)?
+        } else if let Some(jid) = job_id {
+            self.notification_for_job(jid)?
+        } else {
+            None
+        };
+        let now = now();
+        let source_path = source_path.map(|p| p.to_string());
+        let source_exists_i = source_exists as i64;
+        let playable_i = playable as i64;
+        match existing {
+            Some(row) => {
+                let preserve_dismissal = row.kind == "done" && kind == "done";
+                let dismissed_at: Option<String> = if preserve_dismissal {
+                    row.dismissed_at.clone()
+                } else {
+                    None
+                };
+                self.conn.execute(
+                    "UPDATE notifications SET kind = ?1, title = ?2, error = ?3, dismissed_at = ?4, source_path = ?5, source_exists = ?6, playable = ?7, updated_at = ?8 WHERE id = ?9",
+                    params![
+                        kind,
+                        title,
+                        error,
+                        dismissed_at,
+                        source_path,
+                        source_exists_i,
+                        playable_i,
+                        now,
+                        row.id,
+                    ],
+                )?;
+                Ok(row.id)
+            }
+            None => {
+                self.conn.execute(
+                    "INSERT INTO notifications (video_id, job_id, kind, title, error, dismissed_at, source_path, source_exists, playable, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9, ?10)",
+                    params![video_id, job_id, kind, title, error, source_path, source_exists_i, playable_i, now, now],
+                )?;
+                Ok(self.conn.last_insert_rowid() as u64)
+            }
+        }
+    }
+
+    pub fn notification_for_video(&self, video_id: u64) -> anyhow::Result<Option<Notification>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, video_id, job_id, kind, title, error, dismissed_at, source_path, source_exists, playable, created_at, updated_at FROM notifications WHERE video_id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![video_id], |row| {
+            Ok(Notification {
+                id: row.get(0)?,
+                video_id: row.get::<_, Option<u64>>(1)?,
+                job_id: row.get::<_, Option<u64>>(2)?,
+                kind: row.get(3)?,
+                title: row.get(4)?,
+                error: row.get::<_, Option<String>>(5)?,
+                dismissed_at: row.get::<_, Option<String>>(6)?,
+                source_path: row.get::<_, Option<String>>(7)?,
+                source_exists: row.get::<_, i64>(8)? != 0,
+                playable: row.get::<_, i64>(9)? != 0,
+                created_at: row.get(10)?,
+                updated_at: row.get(11)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// Find an orphan notification row by its source file path (used for the
+    /// stale-download and cancelled-orphan flows).
+    pub fn notification_by_source_path(&self, source_path: &str) -> anyhow::Result<Option<Notification>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, video_id, job_id, kind, title, error, dismissed_at, source_path, source_exists, playable, created_at, updated_at FROM notifications WHERE source_path = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![source_path], |row| {
+            Ok(Notification {
+                id: row.get(0)?,
+                video_id: row.get::<_, Option<u64>>(1)?,
+                job_id: row.get::<_, Option<u64>>(2)?,
+                kind: row.get(3)?,
+                title: row.get(4)?,
+                error: row.get::<_, Option<String>>(5)?,
+                dismissed_at: row.get::<_, Option<String>>(6)?,
+                source_path: row.get::<_, Option<String>>(7)?,
+                source_exists: row.get::<_, i64>(8)? != 0,
+                playable: row.get::<_, i64>(9)? != 0,
+                created_at: row.get(10)?,
+                updated_at: row.get(11)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// Upsert an orphan notification row keyed by source_path. The row is
+    /// never dismissed and is never overwritten by a video-backed row (an
+    /// orphan keyed by source_path and a video row never share a path).
+    pub fn upsert_notification_by_source_path(
+        &self,
+        source_path: &str,
+        kind: &str,
+        title: &str,
+        error: Option<&str>,
+        source_exists: bool,
+        playable: bool,
+    ) -> anyhow::Result<u64> {
+        let existing = self.notification_by_source_path(source_path)?;
+        let now = now();
+        let source_exists_i = source_exists as i64;
+        let playable_i = playable as i64;
+        match existing {
+            Some(row) => {
+                let preserve_dismissal = row.kind == "done" && kind == "done";
+                let dismissed_at: Option<String> = if preserve_dismissal {
+                    row.dismissed_at.clone()
+                } else {
+                    None
+                };
+                self.conn.execute(
+                    "UPDATE notifications SET kind = ?1, title = ?2, error = ?3, dismissed_at = ?4, source_path = ?5, source_exists = ?6, playable = ?7, updated_at = ?8 WHERE id = ?9",
+                    params![kind, title, error, dismissed_at, source_path, source_exists_i, playable_i, now, row.id],
+                )?;
+                Ok(row.id)
+            }
+            None => {
+                self.conn.execute(
+                    "INSERT INTO notifications (video_id, job_id, kind, title, error, dismissed_at, source_path, source_exists, playable, created_at, updated_at) VALUES (NULL, NULL, ?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8)",
+                    params![kind, title, error, source_path, source_exists_i, playable_i, now, now],
+                )?;
+                Ok(self.conn.last_insert_rowid() as u64)
+            }
+        }
+    }
+
+    pub fn notification_for_job(&self, job_id: u64) -> anyhow::Result<Option<Notification>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, video_id, job_id, kind, title, error, dismissed_at, source_path, source_exists, playable, created_at, updated_at FROM notifications WHERE job_id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![job_id], |row| {
+            Ok(Notification {
+                id: row.get(0)?,
+                video_id: row.get::<_, Option<u64>>(1)?,
+                job_id: row.get::<_, Option<u64>>(2)?,
+                kind: row.get(3)?,
+                title: row.get(4)?,
+                error: row.get::<_, Option<String>>(5)?,
+                dismissed_at: row.get::<_, Option<String>>(6)?,
+                source_path: row.get::<_, Option<String>>(7)?,
+                source_exists: row.get::<_, i64>(8)? != 0,
+                playable: row.get::<_, i64>(9)? != 0,
+                created_at: row.get(10)?,
+                updated_at: row.get(11)?,
+            })
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// All notification rows, newest first.
+    pub fn list_notifications(&self) -> anyhow::Result<Vec<Notification>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, video_id, job_id, kind, title, error, dismissed_at, source_path, source_exists, playable, created_at, updated_at FROM notifications ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Notification {
+                id: row.get(0)?,
+                video_id: row.get::<_, Option<u64>>(1)?,
+                job_id: row.get::<_, Option<u64>>(2)?,
+                kind: row.get(3)?,
+                title: row.get(4)?,
+                error: row.get::<_, Option<String>>(5)?,
+                dismissed_at: row.get::<_, Option<String>>(6)?,
+                source_path: row.get::<_, Option<String>>(7)?,
+                source_exists: row.get::<_, i64>(8)? != 0,
+                playable: row.get::<_, i64>(9)? != 0,
+                created_at: row.get(10)?,
+                updated_at: row.get(11)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Dismiss a done notification. Returns true if it was dismissed.
+    pub fn dismiss_done_notification(&self, notification_id: u64) -> anyhow::Result<bool> {
+        let now = now();
+        let changed = self.conn.execute(
+            "UPDATE notifications SET dismissed_at = ?1, updated_at = ?2 WHERE id = ?3 AND kind = 'done' AND dismissed_at IS NULL",
+            params![now, now, notification_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Delete a notification row for a video (used on delete / full removal).
+    pub fn delete_notification_for_video(&self, video_id: u64) -> anyhow::Result<()> {
+        self.conn.execute(
+            "DELETE FROM notifications WHERE video_id = ?1",
+            params![video_id],
+        )?;
+        Ok(())
+    }
+
+    /// Delete a notification row for an orphan job.
+    pub fn delete_notification_for_job(&self, job_id: u64) -> anyhow::Result<()> {
+        self.conn.execute(
+            "DELETE FROM notifications WHERE job_id = ?1",
+            params![job_id],
+        )?;
+        Ok(())
+    }
+
+    /// Delete a notification row by id (used by DELETE /api/notifications/:id).
+    pub fn delete_notification_for_id(&self, id: u64) -> anyhow::Result<()> {
+        self.conn.execute(
+            "DELETE FROM notifications WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// Delete an orphan notification row keyed by source_path.
+    pub fn delete_notification_for_source_path(&self, source_path: &str) -> anyhow::Result<()> {
+        self.conn.execute(
+            "DELETE FROM notifications WHERE source_path = ?1",
+            params![source_path],
         )?;
         Ok(())
     }

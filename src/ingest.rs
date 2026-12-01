@@ -656,6 +656,8 @@ pub async fn ingest(
         }
     }
 
+    refresh_notification_for_video(state, video_id);
+
     println!("ingested {} (id={})", path.display(), video_id);
     Ok(Some(IngestOutcome {
         video_id,
@@ -670,6 +672,41 @@ pub async fn ingest(
 /// step produced a playable playlist; `Ok(false)` when HLS failed (the DB
 /// row is left as unplayable and the source file is kept). Errors if the
 /// video is missing or the source file is unreadable.
+/// Ensure the notification row exists for `video_id` and is current:
+/// "done" when the video is playable (hls_m3u8 is set), "failed" when it is
+/// still unplayable.
+///
+/// Idempotent — the upsert in `db.rs` preserves the done dismissal if the
+/// row is already a done row. Callers should call this after ingest or a
+/// retry-conversion so the notification table never drifts from the state
+/// actually on disk and in the DB.
+pub fn refresh_notification_for_video(state: &AppState, video_id: u64) {
+    let db_guard = state.db.lock().unwrap();
+    let Some(db) = db_guard.as_ref() else { return };
+    let video = db.get_video_by_id(video_id).ok().flatten();
+    let Some(video) = video else { return };
+    let playable = !video.hls_m3u8.is_empty();
+    let source_path = PathBuf::from(&video.path);
+    let source_exists = source_path.exists();
+    let error = if playable {
+        None
+    } else {
+        Some("conversion failed — video kept in DB as unplayable".to_string())
+    };
+    let kind = if playable { "done" } else { "failed" };
+    let source_path_str: Option<&str> = if source_exists { Some(video.path.as_str()) } else { None };
+    let _ = db.upsert_notification(
+        Some(video_id),
+        None,
+        kind,
+        video.title.as_str(),
+        error.as_deref(),
+        source_path_str,
+        source_exists,
+        playable,
+    );
+}
+
 pub async fn retry_conversion(
     state: &AppState,
     video_id: u64,
@@ -776,6 +813,8 @@ pub async fn retry_conversion(
             db.update_paths(video_id, &m3u8, &thumb, &audio_rel)?;
         }
     }
+
+    refresh_notification_for_video(state, video_id);
 
     Ok(Some(IngestOutcome {
         video_id,

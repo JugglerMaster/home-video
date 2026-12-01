@@ -373,6 +373,7 @@ pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<I
                 status: JobStatus::Downloading,
                 progress_text: None,
                 progress_pct: None,
+                subdir: Some(subdir.clone()),
                 error: None,
                 created_at: now.clone(),
                 updated_at: now.clone(),
@@ -612,6 +613,25 @@ pub fn recover_stale_downloads(state: &AppState) {
         if queue.list().iter().any(|j| j.url == basename && j.status == JobStatus::Failed) {
             continue;
         }
+        // Surface this stale download as a durable orphan notification row
+        // keyed by the .part file path — survives restarts, shows in the
+        // notifications list with Retry/Delete.
+        {
+            let db_guard = state.db.lock().unwrap();
+            if let Some(db) = db_guard.as_ref() {
+                let first_part = partials.first().map(|p| p.display().to_string());
+                if let Some(part_path) = first_part {
+                    let _ = db.upsert_notification_by_source_path(
+                        &part_path,
+                        "failed",
+                        &format!("Stale download — {basename}"),
+                        Some("interrupted by server restart — stale .part files left behind"),
+                        true,
+                        false,
+                    );
+                }
+            }
+        }
         eprintln!("recover: stale download in {basename} — {} part file(s) — surfacing as failed", partials.len());
         let job = Job {
             id: 0,
@@ -622,6 +642,7 @@ pub fn recover_stale_downloads(state: &AppState) {
             status: JobStatus::Failed,
             progress_text: None,
             progress_pct: None,
+            subdir: None,
             error: Some("interrupted by server restart — stale .part files left behind".to_string()),
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -640,8 +661,8 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
     let Some(job) = job else {
         return Err(anyhow::anyhow!("job {job_id} not found"));
     };
-    if job.status != JobStatus::Failed {
-        return Err(anyhow::anyhow!("job {job_id} is not failed"));
+    if job.status != JobStatus::Failed && job.status != JobStatus::Cancelled {
+        return Err(anyhow::anyhow!("job {job_id} is not failed or cancelled"));
     }
 
     let download_dir_root = {

@@ -74,6 +74,8 @@ pub fn delete_video_by_id(cfg: &Config, db: &Db, id: u64) -> Result<Video, Delet
 
     // Delete the row (playlist items + queue entries cascade inside db.delete_video).
     db.delete_video(id).map_err(DeleteError::Failed)?;
+    // Drop the notification row too — full removal.
+    let _ = db.delete_notification_for_video(id);
 
     // Best-effort artifact cleanup — failures here are logged, not fatal.
     let data_dir = PathBuf::from(&cfg.data_dir);
