@@ -1342,6 +1342,44 @@ struct RemoveItemRequest {
 }
 
 #[derive(Deserialize)]
+struct RenameTagRequest {
+    pub old: String,
+    pub new: String,
+}
+
+#[derive(Deserialize)]
+struct MergeTagRequest {
+    pub old: String,
+    pub new: String,
+}
+
+#[derive(Deserialize)]
+struct CreateCollectionRequest {
+    pub name: String,
+    pub video_ids: Option<Vec<u64>>,
+}
+
+#[derive(Deserialize)]
+struct RenameCollectionRequest {
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+struct AddCollectionItemRequest {
+    pub video_id: u64,
+}
+
+#[derive(Deserialize)]
+struct RemoveCollectionItemRequest {
+    pub video_id: u64,
+}
+
+#[derive(Deserialize)]
+struct ReorderCollectionRequest {
+    pub ordered_ids: Vec<u64>,
+}
+
+#[derive(Deserialize)]
 struct CreatePlaylistRequest {
     pub name: String,
 }
@@ -1584,6 +1622,374 @@ async fn remove_playlist_item(
     let db_guard = state.db.lock().unwrap();
     match db_guard.as_ref() {
         Some(db) => match db.remove_playlist_item(id, body.video_id) {
+            Ok(()) => json_response(StatusCode::OK, json!({})),
+            Err(e) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": e.to_string()}),
+            ),
+        },
+        None => json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": "not configured"}),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tags + Collections (management)
+// ---------------------------------------------------------------------------
+
+/// GET /api/tags → list of tags with counts.
+async fn list_tags(State(state): State<AppState>) -> Response {
+    let db_guard = state.db.lock().unwrap();
+    match db_guard.as_ref() {
+        Some(db) => match db.list_tags() {
+            Ok(tags) => json_response(StatusCode::OK, json!(tags)),
+            Err(e) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": e.to_string()}),
+            ),
+        },
+        None => json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": "not configured"}),
+        ),
+    }
+}
+
+/// POST /api/tags/rename → rename a tag; cascades to every video's tag list.
+async fn rename_tag_post(
+    State(state): State<AppState>,
+    req: Request<Body>,
+) -> Response {
+    if !is_authenticated(&state, &req) {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
+    }
+    let body_bytes = collect_body(req).await;
+    let body_str = String::from_utf8_lossy(&body_bytes);
+    let body: RenameTagRequest = match serde_json::from_str(&body_str) {
+        Ok(b) => b,
+        Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+    };
+    let db_guard = state.db.lock().unwrap();
+    match db_guard.as_ref() {
+        Some(db) => match db.rename_tag(&body.old, &body.new) {
+            Ok(()) => json_response(StatusCode::OK, json!({"ok": true})),
+            Err(e) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": e.to_string()}),
+            ),
+        },
+        None => json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": "not configured"}),
+        ),
+    }
+}
+
+/// POST /api/tags/merge → merge two tags; cascades to every video's tag list.
+async fn merge_tag_post(
+    State(state): State<AppState>,
+    req: Request<Body>,
+) -> Response {
+    if !is_authenticated(&state, &req) {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
+    }
+    let body_bytes = collect_body(req).await;
+    let body_str = String::from_utf8_lossy(&body_bytes);
+    let body: MergeTagRequest = match serde_json::from_str(&body_str) {
+        Ok(b) => b,
+        Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+    };
+    let db_guard = state.db.lock().unwrap();
+    match db_guard.as_ref() {
+        Some(db) => match db.merge_tags(&body.old, &body.new) {
+            Ok(()) => json_response(StatusCode::OK, json!({"ok": true})),
+            Err(e) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": e.to_string()}),
+            ),
+        },
+        None => json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": "not configured"}),
+        ),
+    }
+}
+
+/// DELETE /api/tags/:name → delete a tag; cascades to every video's tag list.
+async fn delete_tag(
+    State(state): State<AppState>,
+    PathExtract(name): PathExtract<String>,
+    req: Request<Body>,
+) -> Response {
+    if !is_authenticated(&state, &req) {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
+    }
+    let db_guard = state.db.lock().unwrap();
+    match db_guard.as_ref() {
+        Some(db) => match db.delete_tag(&name) {
+            Ok(()) => json_response(StatusCode::OK, json!({"ok": true})),
+            Err(e) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": e.to_string()}),
+            ),
+        },
+        None => json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": "not configured"}),
+        ),
+    }
+}
+
+/// GET /api/collections → all collections (list).
+async fn list_collections(State(state): State<AppState>) -> Response {
+    let db_guard = state.db.lock().unwrap();
+    match db_guard.as_ref() {
+        Some(db) => match db.list_collections() {
+            Ok(collections) => json_response(StatusCode::OK, json!(collections)),
+            Err(e) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": e.to_string()}),
+            ),
+        },
+        None => json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": "not configured"}),
+        ),
+    }
+}
+
+/// POST /api/collections → create a collection (optionally with items).
+async fn create_collection_post(
+    State(state): State<AppState>,
+    req: Request<Body>,
+) -> Response {
+    if !is_authenticated(&state, &req) {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
+    }
+    let body_bytes = collect_body(req).await;
+    let body_str = String::from_utf8_lossy(&body_bytes);
+    let body: CreateCollectionRequest = match serde_json::from_str(&body_str) {
+        Ok(b) => b,
+        Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+    };
+    let db_guard = state.db.lock().unwrap();
+    match db_guard.as_ref() {
+        Some(db) => match db.create_collection(&body.name, body.video_ids) {
+            Ok(id) => json_response(StatusCode::CREATED, json!({"id": id})),
+            Err(e) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": e.to_string()}),
+            ),
+        },
+        None => json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": "not configured"}),
+        ),
+    }
+}
+
+/// GET /api/collections/:id → collection detail with its videos (in position order).
+async fn get_collection_detail(
+    State(state): State<AppState>,
+    PathExtract(id): PathExtract<u64>,
+) -> Response {
+    let db_guard = state.db.lock().unwrap();
+    match db_guard.as_ref() {
+        Some(db) => {
+            let collection = match db.get_collection(id) {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    return json_response(StatusCode::NOT_FOUND, json!({"error": "not found"}));
+                }
+                Err(e) => {
+                    return json_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": e.to_string()}),
+                    );
+                }
+            };
+            let items = match db.get_collection_videos(id) {
+                Ok(v) => v,
+                Err(e) => {
+                    return json_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": e.to_string()}),
+                    );
+                }
+            };
+            let json_videos: Vec<serde_json::Value> = items
+                .iter()
+                .map(|v| {
+                    serde_json::json!({
+                        "video_id": v.id,
+                        "title": v.title,
+                        "duration": v.duration,
+                        "resolution": v.resolution,
+                        "codec": v.codec,
+                        "thumbnail": format!("/thumbnail/{}.jpg", v.id),
+                        "m3u8": if !v.hls_m3u8.is_empty() {
+                            format!("/stream/{}", v.hls_m3u8)
+                        } else { String::new() },
+                        "playable": !v.hls_m3u8.is_empty(),
+                    })
+                })
+                .collect();
+            json_response(
+                StatusCode::OK,
+                json!({
+                    "id": collection.id,
+                    "name": collection.name,
+                    "count": collection.count,
+                    "created_at": collection.created_at,
+                    "items": json_videos,
+                }),
+            )
+        }
+        None => json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": "not configured"}),
+        ),
+    }
+}
+
+/// PUT /api/collections/:id → rename a collection.
+async fn rename_collection_post(
+    State(state): State<AppState>,
+    PathExtract(id): PathExtract<u64>,
+    req: Request<Body>,
+) -> Response {
+    if !is_authenticated(&state, &req) {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
+    }
+    let body_bytes = collect_body(req).await;
+    let body_str = String::from_utf8_lossy(&body_bytes);
+    let body: RenameCollectionRequest = match serde_json::from_str(&body_str) {
+        Ok(b) => b,
+        Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+    };
+    let db_guard = state.db.lock().unwrap();
+    match db_guard.as_ref() {
+        Some(db) => match db.rename_collection(id, &body.name) {
+            Ok(()) => json_response(StatusCode::OK, json!({"ok": true})),
+            Err(e) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": e.to_string()}),
+            ),
+        },
+        None => json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": "not configured"}),
+        ),
+    }
+}
+
+/// DELETE /api/collections/:id → delete a collection.
+async fn delete_collection_post(
+    State(state): State<AppState>,
+    PathExtract(id): PathExtract<u64>,
+    req: Request<Body>,
+) -> Response {
+    if !is_authenticated(&state, &req) {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
+    }
+    let db_guard = state.db.lock().unwrap();
+    match db_guard.as_ref() {
+        Some(db) => match db.delete_collection(id) {
+            Ok(()) => json_response(StatusCode::OK, json!({"ok": true})),
+            Err(e) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": e.to_string()}),
+            ),
+        },
+        None => json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": "not configured"}),
+        ),
+    }
+}
+
+/// POST /api/collections/:id/items → add a video to a collection.
+async fn add_collection_item(
+    State(state): State<AppState>,
+    PathExtract(id): PathExtract<u64>,
+    req: Request<Body>,
+) -> Response {
+    if !is_authenticated(&state, &req) {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
+    }
+    let body_bytes = collect_body(req).await;
+    let body_str = String::from_utf8_lossy(&body_bytes);
+    let body: AddCollectionItemRequest = match serde_json::from_str(&body_str) {
+        Ok(b) => b,
+        Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+    };
+    let db_guard = state.db.lock().unwrap();
+    match db_guard.as_ref() {
+        Some(db) => match db.add_collection_item(id, body.video_id) {
+            Ok(()) => json_response(StatusCode::OK, json!({})),
+            Err(e) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": e.to_string()}),
+            ),
+        },
+        None => json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": "not configured"}),
+        ),
+    }
+}
+
+/// DELETE /api/collections/:id/items → remove a video from a collection.
+async fn remove_collection_item(
+    State(state): State<AppState>,
+    PathExtract(id): PathExtract<u64>,
+    req: Request<Body>,
+) -> Response {
+    if !is_authenticated(&state, &req) {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
+    }
+    let body_bytes = collect_body(req).await;
+    let body_str = String::from_utf8_lossy(&body_bytes);
+    let body: RemoveCollectionItemRequest = match serde_json::from_str(&body_str) {
+        Ok(b) => b,
+        Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+    };
+    let db_guard = state.db.lock().unwrap();
+    match db_guard.as_ref() {
+        Some(db) => match db.remove_collection_item(id, body.video_id) {
+            Ok(()) => json_response(StatusCode::OK, json!({})),
+            Err(e) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": e.to_string()}),
+            ),
+        },
+        None => json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": "not configured"}),
+        ),
+    }
+}
+
+/// POST /api/collections/:id/reorder → reorder a collection (ordered_ids array).
+async fn reorder_collection_post(
+    State(state): State<AppState>,
+    PathExtract(id): PathExtract<u64>,
+    req: Request<Body>,
+) -> Response {
+    if !is_authenticated(&state, &req) {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
+    }
+    let body_bytes = collect_body(req).await;
+    let body_str = String::from_utf8_lossy(&body_bytes);
+    let body: ReorderCollectionRequest = match serde_json::from_str(&body_str) {
+        Ok(b) => b,
+        Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+    };
+    let db_guard = state.db.lock().unwrap();
+    match db_guard.as_ref() {
+        Some(db) => match db.reorder_collection(id, body.ordered_ids) {
             Ok(()) => json_response(StatusCode::OK, json!({})),
             Err(e) => json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2456,6 +2862,22 @@ fn build_router(state: AppState) -> Router {
             "/api/playlists/:id/items",
             post(add_playlist_item).delete(remove_playlist_item),
         )
+        .route("/api/tags", get(list_tags))
+        .route("/api/tags/rename", post(rename_tag_post))
+        .route("/api/tags/merge", post(merge_tag_post))
+        .route("/api/tags/:name", delete(delete_tag))
+        .route("/api/collections", get(list_collections).post(create_collection_post))
+        .route(
+            "/api/collections/:id",
+            get(get_collection_detail)
+                .put(rename_collection_post)
+                .delete(delete_collection_post),
+        )
+        .route(
+            "/api/collections/:id/items",
+            post(add_collection_item).delete(remove_collection_item),
+        )
+        .route("/api/collections/:id/reorder", post(reorder_collection_post))
         .route("/api/queue", get(list_queue).post(add_to_queue))
         .route("/api/queue/jobs", get(list_import_jobs))
         .route("/api/queue/jobs/:id/retry", post(retry_import_job))

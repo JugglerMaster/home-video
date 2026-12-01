@@ -11,6 +11,37 @@ use std::time::SystemTime;
 use rusqlite::{params, Connection};
 use serde::Serialize;
 
+/// Normalize a comma-separated tags string into a sorted, deduplicated,
+/// lowercase list. Empty/whitespace entries are dropped.
+fn normalize_tags(tags: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for part in tags.split(',') {
+        let t = part.trim().to_lowercase();
+        if !t.is_empty() && seen.insert(t.clone()) {
+            out.push(t);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A tag term as stored in the taxonomy table.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Tag {
+    pub name: String,
+    pub count: u64,
+}
+
+/// A collection (grouping of videos with an explicit order).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct Collection {
+    pub id: u64,
+    pub name: String,
+    pub created_at: String,
+    pub count: u64,
+}
+
 /// The SQLite connection for home-video.
 pub struct Db {
     conn: Connection,
@@ -122,6 +153,21 @@ impl Db {
                 PRIMARY KEY (playlist_id, video_id),
                 FOREIGN KEY (playlist_id) REFERENCES playlists(id),
                 FOREIGN KEY (video_id) REFERENCES videos(id)
+            ); CREATE TABLE IF NOT EXISTS tags (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                name       TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL
+            ); CREATE TABLE IF NOT EXISTS collections (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                name       TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            ); CREATE TABLE IF NOT EXISTS collection_items (
+                collection_id INTEGER NOT NULL,
+                video_id      INTEGER NOT NULL,
+                position      INTEGER NOT NULL,
+                PRIMARY KEY (collection_id, video_id),
+                FOREIGN KEY (collection_id) REFERENCES collections(id) ON DELETE CASCADE,
+                FOREIGN KEY (video_id) REFERENCES videos(id) ON DELETE CASCADE
             ); CREATE TABLE IF NOT EXISTS queue (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
                 video_id   INTEGER NOT NULL,
@@ -182,11 +228,20 @@ impl Db {
         )?;
         // Rebuild the FTS index so existing rows are searchable (S4).
         self.backfill_fts()?;
+        // Backfill the tags taxonomy from existing free-text tags (S10).
+        self.backfill_tags_and_collections()?;
         Ok(())
     }
 
     /// Add a column to `table` if it is not already present. No-op (and no
     /// error) when the column already exists, so migrations are idempotent.
+    /// Create the tags taxonomy and collections tables, and backfill the
+    /// taxonomy from existing free-text tags (idempotent).
+    pub fn backfill_tags_and_collections(&self) -> anyhow::Result<()> {
+        self.sync_tag_rows()?;
+        Ok(())
+    }
+
     fn add_column_if_missing(&self, table: &str, column: &str, type_def: &str) -> anyhow::Result<()> {
         let mut stmt = self.conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?;
         let rows = stmt.query_map([], |row| {
@@ -335,6 +390,7 @@ impl Db {
             "UPDATE videos SET title = ?1, description = ?2, tags = ?3, updated_at = ?4 WHERE id = ?5",
         )?;
         stmt.execute(params![title, description, tags, now(), id])?;
+        self.sync_tag_rows()?;
         Ok(())
     }
 
@@ -432,6 +488,7 @@ impl Db {
         // Remove the video row (FTS sync triggers handle the search index).
         let mut stmt = self.conn.prepare("DELETE FROM videos WHERE id = ?1")?;
         let n: usize = stmt.execute(params![id])?;
+        self.sync_tag_rows()?;
         Ok(n as u64)
     }
 
@@ -914,6 +971,288 @@ impl Db {
         Ok(self.conn.last_insert_rowid() as u64)
     }
 
+    // ---- Tags (taxonomy) ----
+
+    /// (Name, video count) for all tags present in the taxonomy.
+    pub fn list_tags(&self) -> anyhow::Result<Vec<Tag>> {
+        let mut usage: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        let mut stmt = self.conn.prepare("SELECT tags FROM videos")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for r in rows {
+            for t in normalize_tags(&r?) {
+                *usage.entry(t).or_insert(0) += 1;
+            }
+        }
+        let mut out: Vec<Tag> = usage.into_iter().map(|(name, count)| Tag { name, count }).collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// Auto-create tag rows for everything present in videos.tags and remove
+    /// rows that no video uses anymore. Idempotent.
+    pub fn sync_tag_rows(&self) -> anyhow::Result<()> {
+        let mut stmt = self.conn.prepare("SELECT tags FROM videos")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for r in rows {
+            for t in normalize_tags(&r?) {
+                used.insert(t);
+            }
+        }
+        for tag in used.iter() {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO tags (name, created_at) VALUES (?1, ?2)",
+                params![tag, now()],
+            )?;
+        }
+        let mut stmt = self.conn.prepare("SELECT name FROM tags")?;
+        let names = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for n in names {
+            let n = n?;
+            if !used.contains(&n) {
+                self.conn.execute("DELETE FROM tags WHERE name = ?1", params![n])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rename a tag (case-insensitively), cascading to every video tag list.
+    pub fn rename_tag(&self, old: &str, new: &str) -> anyhow::Result<()> {
+        self.cascade_tag(old, new)
+    }
+
+    /// Delete a tag (case-insensitively), cascading to every video tag list.
+    pub fn delete_tag(&self, name: &str) -> anyhow::Result<()> {
+        self.cascade_tag(name, "")
+    }
+
+    /// Merge two tags by renaming `old` → `new` and dropping the old tag row.
+    pub fn merge_tags(&self, old: &str, new: &str) -> anyhow::Result<()> {
+        self.cascade_tag(old, new)
+    }
+
+    /// Cascade `old` → `new` across every video's tags (or drop the tag when
+    /// `new` is empty). Re-writes each touched video's `tags` column.
+    fn cascade_tag(&self, old: &str, new: &str) -> anyhow::Result<()> {
+        let old_norm = old.trim().to_lowercase();
+        if old_norm.is_empty() {
+            return Ok(());
+        }
+        let new_norm = new.trim().to_lowercase();
+        let mut stmt = self.conn.prepare("SELECT id, tags FROM videos")?;
+        let rows: Vec<(u64, String)> = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, u64>(0)?, row.get::<_, Option<String>>(1).unwrap_or(None).unwrap_or_default()))
+            })?
+            .collect::<Result<Vec<(u64, String)>, _>>()?;
+        for (id, current) in rows {
+            let tags = normalize_tags(&current);
+            let mut changed = false;
+            let new_tags: Vec<String> = tags
+                .into_iter()
+                .filter_map(|t| {
+                    if t == old_norm {
+                        changed = true;
+                        if new_norm.is_empty() {
+                            None
+                        } else {
+                            Some(new_norm.clone())
+                        }
+                    } else {
+                        Some(t)
+                    }
+                })
+                .collect();
+            if changed {
+                let deduped: Vec<String> = {
+                    let mut seen = std::collections::HashSet::new();
+                    let mut out = Vec::new();
+                    for t in new_tags {
+                        if seen.insert(t.clone()) {
+                            out.push(t);
+                        }
+                    }
+                    out
+                };
+                self.rewrite_video_tags(id, deduped.join(", "))?;
+            }
+        }
+        self.sync_tag_rows()?;
+        Ok(())
+    }
+
+    /// Cascade `old` → `new` across every video's tags (or drop the tag when
+    /// `new` is empty). Re-writes each touched video's `tags` column.
+    /// Re-write a video's tags column (triggers FTS sync).
+    fn rewrite_video_tags(&self, id: u64, tags: String) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE videos SET tags = ?1, updated_at = ?2 WHERE id = ?3",
+            params![tags, now(), id],
+        )?;
+        Ok(())
+    }
+
+    // ---- Collections (unordered-but-orderable library groupings) ----
+
+    /// Create a collection, optionally with initial items (in given order).
+    pub fn create_collection(&self, name: &str, video_ids: Option<Vec<u64>>) -> anyhow::Result<u64> {
+        let mut stmt = self.conn.prepare(
+            "INSERT INTO collections (name, created_at) VALUES (?1, ?2)",
+        )?;
+        stmt.execute(params![name, now()])?;
+        let id = self.conn.last_insert_rowid() as u64;
+        if let Some(ids) = video_ids {
+            for (i, video_id) in ids.iter().enumerate() {
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO collection_items (collection_id, video_id, position) VALUES (?1, ?2, ?3)",
+                    params![id, video_id, i as i64],
+                )?;
+            }
+        }
+        Ok(id)
+    }
+
+    /// List all collections (id, name, created_at, item count).
+    pub fn list_collections(&self) -> anyhow::Result<Vec<Collection>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, created_at, COUNT(ci.video_id) FROM collections c LEFT JOIN collection_items ci ON ci.collection_id = c.id GROUP BY c.id ORDER BY c.id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Collection {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                created_at: row.get(2)?,
+                count: row.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Get a single collection by id (with item count).
+    pub fn get_collection(&self, id: u64) -> anyhow::Result<Option<Collection>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, created_at, COUNT(ci.video_id) FROM collections c LEFT JOIN collection_items ci ON ci.collection_id = c.id WHERE c.id = ?1 GROUP BY c.id",
+        )?;
+        match stmt.query_row(params![id], |row| {
+            Ok(Collection {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                created_at: row.get(2)?,
+                count: row.get(3)?,
+            })
+        }) {
+            Ok(c) => Ok(Some(c)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(anyhow::anyhow!("get_collection: {e}")),
+        }
+    }
+
+    /// Videos in a collection, in position order.
+    pub fn get_collection_videos(&self, collection_id: u64) -> anyhow::Result<Vec<Video>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT v.* FROM collection_items ci
+             JOIN videos v ON v.id = ci.video_id
+             WHERE ci.collection_id = ?1
+             ORDER BY ci.position ASC",
+        )?;
+        let rows = stmt.query_map(params![collection_id], |row| {
+            Ok(Video {
+                id: row.get(0)?,
+                fingerprint: row.get(1)?,
+                path: row.get(2)?,
+                title: row.get(3)?,
+                description: row.get(4)?,
+                tags: row.get(5)?,
+                duration: row.get(6)?,
+                resolution: row.get(7)?,
+                codec: row.get(8)?,
+                size: row.get(9)?,
+                bitrate: row.get(10)?,
+                created_at: row.get(11)?,
+                updated_at: row.get(12)?,
+                hls_m3u8: row.get(13)?,
+                thumbnail_path: row.get(14)?,
+                playback_position: row.get(15)?,
+                favorite: row.get(16)?,
+                audio_path: row.get::<_, Option<String>>(17)?.unwrap_or_default(),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Rename a collection.
+    pub fn rename_collection(&self, id: u64, name: &str) -> anyhow::Result<()> {
+        let mut stmt = self.conn.prepare("UPDATE collections SET name = ?1 WHERE id = ?2")?;
+        stmt.execute(params![name, id])?;
+        Ok(())
+    }
+
+    /// Delete a collection (items are removed by ON DELETE CASCADE).
+    pub fn delete_collection(&self, id: u64) -> anyhow::Result<()> {
+        self.conn.execute("DELETE FROM collection_items WHERE collection_id = ?1", params![id])?;
+        self.conn.execute("DELETE FROM collections WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Add a video to a collection (position = next). No-op if present.
+    pub fn add_collection_item(&self, collection_id: u64, video_id: u64) -> anyhow::Result<()> {
+        let mut stmt = self.conn.prepare(
+            "SELECT MAX(position) AS max_p FROM collection_items WHERE collection_id = ?1",
+        )?;
+        let max_p: Option<i64> = stmt.query_row(params![collection_id], |row| row.get(0))?;
+        let position = max_p.map(|p| p + 1).unwrap_or(0);
+        self.conn.execute(
+            "INSERT OR IGNORE INTO collection_items (collection_id, video_id, position) VALUES (?1, ?2, ?3)",
+            params![collection_id, video_id, position],
+        )?;
+        Ok(())
+    }
+
+    /// Remove a video from a collection.
+    pub fn remove_collection_item(&self, collection_id: u64, video_id: u64) -> anyhow::Result<()> {
+        self.conn.execute(
+            "DELETE FROM collection_items WHERE collection_id = ?1 AND video_id = ?2",
+            params![collection_id, video_id],
+        )?;
+        Ok(())
+    }
+
+    /// Reorder a collection's items. `ordered_ids` must contain every item
+    /// currently in the collection (missing ids are appended, stale ids are
+    /// ignored). Positions are rewritten positional, starting at 0.
+    pub fn reorder_collection(&self, collection_id: u64, ordered_ids: Vec<u64>) -> anyhow::Result<()> {
+        // Current items.
+        let mut stmt = self.conn.prepare(
+            "SELECT video_id FROM collection_items WHERE collection_id = ?1",
+        )?;
+        let current: Vec<u64> = stmt.query_map(params![collection_id], |row| row.get(0))?.collect::<Result<Vec<u64>, _>>()?;
+
+        // Guard against missing ids by appending any not listed.
+        let mut seen = std::collections::HashSet::new();
+        for id in &ordered_ids {
+            seen.insert(*id);
+        }
+        let mut final_order = ordered_ids.clone();
+        for id in current.iter() {
+            if !seen.contains(id) {
+                final_order.push(*id);
+            }
+        }
+
+        let mut stmt = self.conn.prepare("UPDATE collection_items SET position = ?1 WHERE collection_id = ?2 AND video_id = ?3")?;
+        for (i, video_id) in final_order.iter().enumerate() {
+            stmt.execute(params![i as i64, collection_id, video_id])?;
+        }
+        Ok(())
+    }
 }
 
 
@@ -1145,6 +1484,128 @@ mod tests {
         let playlists = db.get_playlists().unwrap();
         assert_eq!(playlists[0].id, p2, "newest first");
         assert_eq!(playlists[1].id, p1);
+    }
+
+    #[test]
+    fn insert_video_populates_tags_taxonomy_and_counts() {
+        let (db, _dir) = make_db();
+        let v1 = db.insert_video(&sample_video("Alpha", "fp-a")).unwrap();
+        let mut v2 = sample_video("Beta", "fp-b");
+        v2.tags = "alpha,beta,alpha".to_string();
+        // insert a video with tags; normalization + dedupe + zero-count cleanup occur
+        let mut video = v2.clone();
+        video.tags = "Alpha, BETA".to_string();
+        db.insert_video(&video).unwrap();
+        let tags = db.list_tags().unwrap();
+        // Both normalized: "alpha" (from v1? no — v1 has no tags), so only for v2
+        let names: Vec<&str> = tags.iter().map(|t| t.name.as_str()).collect::<Vec<&str>>();
+        assert!(names.contains(&"alpha"), "tags should contain alpha");
+        assert!(names.contains(&"beta"), "tags should contain beta");
+        assert_eq!(tags.iter().find(|t| t.name == "alpha").unwrap().count, 1);
+        // update one video so alpha count is 2
+        let mut v3 = sample_video("Gamma", "fp-c");
+        v3.tags = "alpha".to_string();
+        db.insert_video(&v3).unwrap();
+        let tags = db.list_tags().unwrap();
+        assert_eq!(tags.iter().find(|t| t.name == "alpha").unwrap().count, 2);
+        let _ = v1;
+    }
+
+    #[test]
+    fn rename_tag_cascades_and_deletes_orphan() {
+        let (db, _dir) = make_db();
+        let mut v = sample_video("Alpha", "fp-a");
+        v.tags = "old, keep".to_string();
+        let id = db.insert_video(&v).unwrap();
+        db.rename_tag("old", "new").unwrap();
+        let v = db.get_video_by_id(id).unwrap().unwrap();
+        let tags: Vec<&str> = v.tags.split(",").map(|x| x.trim()).filter(|x| !x.is_empty()).collect();
+        assert!(!tags.contains(&"old"));
+        let all_tags = db.list_tags().unwrap();
+        let names: Vec<&str> = all_tags.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"new"));
+        assert!(!names.contains(&"old"));
+    }
+
+    #[test]
+    fn delete_tag_cascades_and_prunes_tag_row() {
+        let (db, _dir) = make_db();
+        let mut v = sample_video("Alpha", "fp-a");
+        v.tags = "old".to_string();
+        let id = db.insert_video(&v).unwrap();
+        db.delete_tag("old").unwrap();
+        let v = db.get_video_by_id(id).unwrap().unwrap();
+        assert_eq!(v.tags, "");
+        assert!(db.list_tags().unwrap().iter().all(|t| t.name != "old"));
+    }
+
+    #[test]
+    fn merge_tags_deduplicates_video_tags() {
+        let (db, _dir) = make_db();
+        let mut v = sample_video("Alpha", "fp-a");
+        v.tags = "old,dup".to_string();
+        let id = db.insert_video(&v).unwrap();
+        db.merge_tags("old", "dup").unwrap();
+        let v = db.get_video_by_id(id).unwrap().unwrap();
+        assert_eq!(v.tags, "dup");
+    }
+
+    #[test]
+    fn insert_video_creates_collection_and_lists_in_order() {
+        let (db, _dir) = make_db();
+        let v1 = db.insert_video(&sample_video("One", "fp-a")).unwrap();
+        let v2 = db.insert_video(&sample_video("Two", "fp-b")).unwrap();
+        let cid = db.create_collection("Rust", None).unwrap();
+        db.add_collection_item(cid, v1).unwrap();
+        db.add_collection_item(cid, v2).unwrap();
+        let detail = db.get_collection_videos(cid).unwrap();
+        assert_eq!(detail.len(), 2);
+        assert_eq!(detail[0].title, "One");
+        assert_eq!(detail[1].title, "Two");
+        let v3 = db.insert_video(&sample_video("Three", "fp-c")).unwrap();
+        let v4 = db.insert_video(&sample_video("Four", "fp-d")).unwrap();
+        let cid2 = db.create_collection("Parallel", Some(vec![v3, v4])).unwrap();
+        let detail2 = db.get_collection_videos(cid2).unwrap();
+        assert_eq!(detail2.len(), 2);
+        let collections = db.list_collections().unwrap();
+        assert_eq!(collections.len(), 2);
+        assert_eq!(collections[0].count, 2, "newest first");
+    }
+
+    #[test]
+    fn delete_video_drops_collection_items_silently() {
+        let (db, _dir) = make_db();
+        let v1 = db.insert_video(&sample_video("One", "fp-a")).unwrap();
+        let cid = db.create_collection("Rust", None).unwrap();
+        db.add_collection_item(cid, v1).unwrap();
+        assert_eq!(db.get_collection_videos(cid).unwrap().len(), 1);
+        db.delete_video(v1).unwrap();
+        assert_eq!(db.get_collection_videos(cid).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn reorder_collection_sets_positions_consistent_order() {
+        let (db, _dir) = make_db();
+        let v1 = db.insert_video(&sample_video("One", "fp-a")).unwrap();
+        let v2 = db.insert_video(&sample_video("Two", "fp-b")).unwrap();
+        let v3 = db.insert_video(&sample_video("Three", "fp-c")).unwrap();
+        let cid = db.create_collection("Rust", None).unwrap();
+        db.add_collection_item(cid, v1).unwrap();
+        db.add_collection_item(cid, v2).unwrap();
+        db.add_collection_item(cid, v3).unwrap();
+        db.reorder_collection(cid, vec![v3, v1, v2]).unwrap();
+        let detail = db.get_collection_videos(cid).unwrap();
+        assert_eq!(detail[0].title, "Three");
+        assert_eq!(detail[1].title, "One");
+        assert_eq!(detail[2].title, "Two");
+    }
+
+    #[test]
+    fn create_collection_with_empty_name_is_rejected_by_caller_not_db() {
+        // Name is a free string; the UI rejects empties. The DB does not reject.
+        let (db, _dir) = make_db();
+        let cid = db.create_collection("", None).unwrap();
+        assert_eq!(db.get_collection(cid).unwrap().unwrap().name, "");
     }
 
     #[test]

@@ -33,7 +33,10 @@ function activate(name) {
     try {
         sessionStorage.setItem("active_tab", homeForDetail);
     } catch (e) {}
-    if (name === "library") renderLibrary();
+    if (name === "library") {
+        renderLibrary();
+        loadTagsAndCollections();
+    }
     if (name === "playlist") loadPlaylists();
     if (name === "queue") loadConversionQueue();
     if (name === "admin") renderAdmin();
@@ -723,7 +726,13 @@ function updateSyncStatus(text) {
 
 function updateSelectedCount() {
     const el = document.getElementById("selected-count");
-    el.textContent = selectedIds.size > 0 ? selectedIds.size + " selected" : "";
+    if (el) el.textContent = selectedIds.size > 0 ? selectedIds.size + " selected" : "";
+    const bulkBtn = document.getElementById("bulk-collection-btn");
+    if (bulkBtn) {
+        bulkBtn.style.display = selectedIds.size > 0 ? "inline-block" : "none";
+        const countEl = document.getElementById("selected-count-btn");
+        if (countEl) countEl.textContent = selectedIds.size;
+    }
 }
 
 // "Select all" toggles every visible (filtered) video checkbox.
@@ -768,10 +777,284 @@ document.getElementById("delete-selected-btn").addEventListener("click", functio
                 }
                 if (!failed.length && err) err.textContent = "";
                 renderLibrary();
+                loadTagsAndCollections();
             }
         });
     });
 });
+
+// ---------------------------------------------------------------------------
+// Tags + Collections (Library management)
+// ---------------------------------------------------------------------------
+
+let activeTag = null;
+let tagsData = [];
+let collectionsData = [];
+
+function loadTagsAndCollections() {
+    fetchJson("/api/tags").then(function (list) {
+        tagsData = list || [];
+        renderTagsBar();
+    }).catch(function () {
+        tagsData = [];
+        renderTagsBar();
+    });
+    fetchJson("/api/collections").then(function (list) {
+        collectionsData = list || [];
+        renderCollectionsList();
+    }).catch(function () {
+        collectionsData = [];
+        renderCollectionsList();
+    });
+}
+
+function renderTagsBar() {
+    const el = document.getElementById("tags-bar");
+    if (!el) return;
+    if (!tagsData || tagsData.length === 0) {
+        el.innerHTML = "<span class='tags-empty'>No tags yet</span>";
+        return;
+    }
+    el.innerHTML = tagsData.map(function (t) {
+        const cls = activeTag === t.name ? "tag-chip active" : "tag-chip";
+        return "<span class='" + cls + "' data-tag='" + esc(t.name) + "'>" +
+            "<button type='button' class='tag-chip-toggle' data-tag='" + esc(t.name) + "'>" +
+                esc(t.name) + " <span class='tag-count'>" + t.count + "</span>" +
+            "</button>" +
+            (session.authenticated ?
+                "<span class='tag-actions'>" +
+                    "<button type='button' class='tag-action-btn' data-action='rename' data-tag='" + esc(t.name) + "' title='Rename tag'>&#9998;</button>" +
+                    "<button type='button' class='tag-action-btn' data-action='merge' data-tag='" + esc(t.name) + "' title='Merge tag'>&#8666;</button>" +
+                    "<button type='button' class='tag-action-btn' data-action='delete' data-tag='" + esc(t.name) + "' title='Delete tag'>&#10008;</button>" +
+                "</span>"
+            : "") +
+        "</span>";
+    }).join("");
+    el.querySelectorAll(".tag-chip-toggle").forEach(function (chip) {
+        chip.addEventListener("click", function () {
+            const tag = chip.dataset.tag;
+            activeTag = activeTag === tag ? null : tag;
+            applyFilters();
+            renderTagsBar();
+        });
+    });
+    el.querySelectorAll(".tag-action-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            const tag = btn.dataset.tag;
+            const action = btn.dataset.action;
+            if (action === "delete") {
+                if (!confirm("Delete tag '" + tag + "'? Videos will lose this tag.")) return;
+                dropTagFromName(tag);
+            } else if (action === "rename") {
+                const newName = prompt("Rename '" + tag + "' to:", tag);
+                if (newName && newName.trim() && newName.trim() !== tag) renameTag(tag, newName.trim());
+            } else if (action === "merge") {
+                const newName = prompt("Merge '" + tag + "' into which tag?", tag);
+                if (newName && newName.trim()) mergeTag(tag, newName.trim());
+            }
+        });
+    });
+}
+
+function dropTagFromName(name) {
+    if (!session.authenticated) return;
+    if (!confirm("Delete tag '" + name + "'? Videos will lose this tag.")) return;
+    fetch("/api/tags/" + encodeURIComponent(name), { method: "DELETE" }).then(function (r) {
+        if (r.ok) {
+            loadTagsAndCollections();
+            applyFilters();
+        }
+    }).catch(function () {});
+}
+
+function renameTag(oldName, newName) {
+    if (!session.authenticated) return;
+    fetch("/api/tags/rename", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ old: oldName, new: newName }),
+    }).then(function (r) {
+        if (r.ok) {
+            loadTagsAndCollections();
+            applyFilters();
+        }
+    }).catch(function () {});
+}
+
+function mergeTag(oldName, newName) {
+    if (!session.authenticated) return;
+    fetch("/api/tags/merge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ old: oldName, new: newName }),
+    }).then(function (r) {
+        if (r.ok) {
+            loadTagsAndCollections();
+            applyFilters();
+        }
+    }).catch(function () {});
+}
+
+function renderCollectionsList() {
+    const el = document.getElementById("collections-list");
+    if (!el) return;
+    const rows = collectionsData.map(function (c) {
+
+        return "<div class='collection-card' data-id='" + c.id + "'>" +
+            "<div class='collection-header'>" +
+                "<span class='collection-name'>" + esc(c.name) + "</span>" +
+                "<span class='collection-count'>" + (c.count || 0) + " videos</span>" +
+                (session.authenticated ?
+                    "<button class='small-btn collection-rename' type='button' data-id='" + c.id + "' title='Rename'>&#9998;</button>" +
+                    "<button class='small-btn collection-delete' type='button' data-id='" + c.id + "' title='Delete'>&#10008;</button>"
+                    : "") +
+            "</div>" +
+            "<div class='collection-hint'>Loading items\u2026</div>" +
+            "<ol class='collection-items' data-id='" + c.id + "'></ol>" +
+        "</div>";
+    }).join("");
+    el.innerHTML = rows || "<p class='collections-empty'>No collections yet.</p>";
+    collectionsData.forEach(function (c) {
+        loadCollectionItems(c.id);
+    });
+    el.querySelectorAll(".collection-rename").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            const id = parseInt(btn.dataset.id);
+            const current = collectionsData.find((c) => c.id === id);
+            const newName = prompt("Rename collection:", current ? current.name : "");
+            if (newName === null) return;
+            fetch("/api/collections/" + id, {
+                method: "PUT",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ name: newName }),
+            }).then(function (r) {
+                if (r.ok) loadTagsAndCollections();
+            }).catch(function () {});
+        });
+    });
+    el.querySelectorAll(".collection-delete").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            const id = parseInt(btn.dataset.id);
+            const c = collectionsData.find((c) => c.id === id);
+            if (!confirm("Delete collection '" + (c ? c.name : id) + "'? Videos are not deleted.")) return;
+            fetch("/api/collections/" + id, { method: "DELETE" }).then(function (r) {
+                if (r.ok) loadTagsAndCollections();
+            }).catch(function () {});
+        });
+    });
+}
+
+function loadCollectionItems(collectionId) {
+    fetchJson("/api/collections/" + collectionId).then(function (detail) {
+        const ol = document.querySelector(".collection-items[data-id='" + collectionId + "']");
+        if (!ol) return;
+        const hint = ol.previousElementSibling;
+        if (hint) hint.textContent = "";
+        const itemsHtml = detail.items.map(function (item, idx) {
+            const canReorder = session.authenticated;
+            const canAddMore = session.authenticated;
+            return "<li class='collection-item' data-vid='" + item.video_id + "'>" +
+                "<span class='collection-item-title'>" + esc(item.title || "(untitled)") + "</span>" +
+                "<span class='collection-item-dur'>" + formatDuration(item.duration) + "</span>" +
+                (canReorder ?
+                    "<button class='tiny-btn move-up' type='button' data-id='" + collectionId + "' data-vid='" + item.video_id + "' title='Move up'>&#9650;</button>" +
+                    "<button class='tiny-btn move-down' type='button' data-id='" + collectionId + "' data-vid='" + item.video_id + "' title='Move down'>&#9660;</button>" +
+                    "<button class='tiny-btn remove-item' type='button' data-id='" + collectionId + "' data-vid='" + item.video_id + "' title='Remove'>&#10008;</button>"
+                    : "") +
+                "</li>";
+        }).join("");
+        ol.innerHTML = itemsHtml + (detail.items.length === 0 ? "<li class='collection-empty-item'>No videos yet</li>" : "");
+        // Dock the chips for adding remove-item buttons: move up/down/remove events
+        ol.querySelectorAll(".move-up, .move-down, .remove-item").forEach(function (btn) {
+            btn.addEventListener("click", function () {
+                const vid = parseInt(btn.dataset.vid);
+                const itemId = parseInt(btn.dataset.id);
+                if (btn.classList.contains("remove-item")) {
+                    fetch("/api/collections/" + itemId + "/items", {
+                        method: "DELETE",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ video_id: vid }),
+                    }).then(function (r) {
+                        if (r.ok) loadTagsAndCollections();
+                    }).catch(function () {});
+                    return;
+                }
+                // Reorder: read current order, toggle position of the video
+                const ids = Array.from(ol.querySelectorAll(".collection-item")).map(function (li) {
+                    return parseInt(li.dataset.vid);
+                });
+                const i = ids.indexOf(vid);
+                const j = btn.classList.contains("move-up") ? i - 1 : i + 1;
+                if (j < 0 || j >= ids.length) return;
+                const newOrder = ids.slice();
+                newOrder.splice(i, 1);
+                newOrder.splice(j, 0, vid);
+                fetch("/api/collections/" + itemId + "/reorder", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ ordered_ids: newOrder }),
+                }).then(function (r) {
+                    if (r.ok) loadTagsAndCollections();
+                }).catch(function () {});
+            });
+        });
+    }).catch(function () {
+        const hint = document.querySelector(".collection-items[data-id='" + collectionId + "']");
+        if (hint && hint.previousElementSibling) hint.previousElementSibling.textContent = "Failed to load items";
+    });
+}
+
+document.getElementById("collection-create-btn").addEventListener("click", function () {
+    const input = document.getElementById("collection-name");
+    const name = (input.value || "").trim();
+    if (!name || !session.authenticated) return;
+    fetch("/api/collections", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name }),
+    }).then(function (r) {
+        if (r.ok) {
+            input.value = "";
+            loadTagsAndCollections();
+        }
+    }).catch(function () {});
+});
+
+document.getElementById("bulk-collection-btn").addEventListener("click", function () {
+    if (!session.authenticated) return;
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    const name = prompt("Collection name for selected videos:");
+    if (!name) return;
+    fetch("/api/collections", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name, video_ids: ids }),
+    }).then(function (r) {
+        if (r.ok) {
+            selectedIds.clear();
+            updateSelectedCount();
+            loadTagsAndCollections();
+        }
+    }).catch(function () {});
+});
+
+// Tags-filter-aware applyFilters (search/codec/fav on top)
+function applyFilters() {
+    const q = document.getElementById("search-input").value.toLowerCase();
+    const codec = document.getElementById("codec-filter").value.toLowerCase();
+    const favOnly = document.getElementById("fav-filter").checked;
+    filteredVideos = videos.filter(function (v) {
+        const tagsArr = (v.tags || "").split(",").map(function (t) { return t.trim().toLowerCase(); }).filter(Boolean);
+        return (!activeTag || tagsArr.includes(activeTag)) &&
+            (v.title.toLowerCase().includes(q) ||
+             v.description.toLowerCase().includes(q) ||
+             v.tags.toLowerCase().includes(q)) &&
+            (codec === "" || v.codec.toLowerCase().includes(codec)) &&
+            (!favOnly || v.favorite);
+    });
+    renderLibraryCards();
+}
 
 // ---------------------------------------------------------------------------
 // Single-video view
@@ -1462,6 +1745,10 @@ function updateDeleteButtons() {
     const isAdmin = session.authenticated;
     document.getElementById("delete-selected-btn").style.display = isAdmin ? "" : "none";
     document.getElementById("delete-video-btn").style.display = isAdmin ? "" : "none";
+    const bulkBtn = document.getElementById("bulk-collection-btn");
+    if (bulkBtn) {
+        bulkBtn.style.display = isAdmin && selectedIds.size > 0 ? "inline-block" : "none";
+    }
     updateCastSection();
 }
 
