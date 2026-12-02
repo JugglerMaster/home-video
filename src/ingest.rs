@@ -679,6 +679,15 @@ pub async fn ingest(
 
     refresh_notification_for_video(state, video_id);
 
+    // Drop the video from the DB queue once the pipeline has run — whether
+    // it succeeded or failed, the video is no longer "waiting in line".
+    {
+        let db_guard = state.db.lock().unwrap();
+        if let Some(db) = &*db_guard {
+            let _ = db.remove_queue_by_video(video_id);
+        }
+    }
+
     println!("ingested {} (id={})", path.display(), video_id);
     Ok(Some(IngestOutcome {
         video_id,
@@ -836,6 +845,14 @@ pub async fn retry_conversion(
     }
 
     refresh_notification_for_video(state, video_id);
+
+    // Same drop of the video from the DB queue as the ingest pipeline.
+    {
+        let db_guard = state.db.lock().unwrap();
+        if let Some(db) = &*db_guard {
+            let _ = db.remove_queue_by_video(video_id);
+        }
+    }
 
     Ok(Some(IngestOutcome {
         video_id,

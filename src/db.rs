@@ -471,6 +471,16 @@ impl Db {
         Ok(())
     }
 
+    /// Remove all queue rows referencing this video (e.g. once the
+    /// conversion completes). Returns the number of rows removed.
+    pub fn remove_queue_by_video(&self, video_id: u64) -> anyhow::Result<u64> {
+        let n = self.conn.execute(
+            "DELETE FROM queue WHERE video_id = ?1",
+            params![video_id],
+        )?;
+        Ok(n as u64)
+    }
+
     /// Delete a video row, its playlist items, and anything in the queue
     /// referencing it. Returns the number of rows removed from `videos`
     /// (0 if the video did not exist).
@@ -1408,6 +1418,25 @@ mod tests {
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].id, id);
         assert_ne!(db.get_queue().unwrap()[0].fingerprint.as_str(), "deleted");
+    }
+
+    #[test]
+    fn remove_queue_by_video_deletes_all_rows_for_that_video() {
+        let (db, _dir) = make_db();
+        let id = db.insert_video(&sample_video("Alpha", "fp-a")).unwrap();
+        let other = db.insert_video(&sample_video("Beta", "fp-b")).unwrap();
+        db.add_to_queue(id).unwrap();
+        db.add_to_queue(id).unwrap(); // same video again
+        db.add_to_queue(other).unwrap();
+
+        let removed = db.remove_queue_by_video(id).unwrap();
+        assert_eq!(removed, 2);
+        let queue = db.get_queue().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].id, other);
+
+        // no-op when the video has no queue rows
+        assert_eq!(db.remove_queue_by_video(id).unwrap(), 0);
     }
 
     #[test]
