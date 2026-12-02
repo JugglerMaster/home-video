@@ -78,6 +78,7 @@ fn make_state(data_dir: PathBuf, db: Db) -> AppState {
                 convert_quality: "medium".to_string(),
                 default_convert_format: "h264".to_string(),
                 convert_all: true,
+        convert_threads: None,
                 upnp: home_video::config::UpnpSettings {
                     enabled: false,
                     discovery_interval_s: 30,
@@ -101,6 +102,7 @@ fn default_convert() -> ingest::ConvertSettings {
         quality: "medium".to_string(),
         target_format: "h264".to_string(),
         convert_all: true,
+        threads: None,
     }
 }
 
@@ -215,6 +217,7 @@ async fn hls_refuses_non_playback_when_conversion_off() {
         quality: "medium".to_string(),
         target_format: "h264".to_string(),
         convert_all: false,
+        threads: None,
     };
     // av1 is not playback-supported and conversion is off → must fail.
     let result = ingest::hls(&src, &out_dir, "av1", &off, 100.0, None, None);
@@ -238,6 +241,7 @@ async fn hls_copy_stream_ignores_convert_all_off() {
         quality: "medium".to_string(),
         target_format: "h264".to_string(),
         convert_all: false,
+        threads: None,
     };
     // h264 is playback-supported → copy-stream even when conversion is off.
     ingest::hls(&src, &out_dir, "h264", &off, 100.0, None, None).expect("hls copy-stream with convert_all off");

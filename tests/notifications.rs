@@ -44,6 +44,7 @@ fn make_state(data_dir: PathBuf, db: Db) -> AppState {
                 convert_quality: "medium".to_string(),
                 default_convert_format: "h264".to_string(),
                 convert_all: true,
+        convert_threads: None,
                 upnp: UpnpSettings {
                     enabled: false,
                     discovery_interval_s: 30,

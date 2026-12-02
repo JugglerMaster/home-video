@@ -64,6 +64,9 @@ pub struct Config {
     pub default_convert_format: String,
     #[serde(default = "default_convert_all")]
     pub convert_all: bool,
+    // Optional explicit ffmpeg thread count. None = auto (all but one core).
+    #[serde(default)]
+    pub convert_threads: Option<u32>,
     // UPnP/Sonos casting (docs/plans/upnp-sonos-casting.md).
     #[serde(default)]
     pub upnp: UpnpSettings,
@@ -103,6 +106,7 @@ pub fn from_setup(
         convert_quality: default_convert_quality(),
         default_convert_format: default_convert_format(),
         convert_all: default_convert_all(),
+        convert_threads: None,
         upnp: UpnpSettings {
             enabled: false,
             discovery_interval_s: default_upnp_discovery_interval(),
@@ -141,6 +145,11 @@ pub fn validate(config: &Config) -> anyhow::Result<()> {
     if config.port == 0 {
         return Err(anyhow::anyhow!("port must be > 0"));
     }
+    if let Some(threads) = config.convert_threads {
+        if threads == 0 {
+            return Err(anyhow::anyhow!("convert_threads must be > 0"));
+        }
+    }
     if !["low", "medium", "high"].contains(&config.convert_quality.as_str()) {
         return Err(anyhow::anyhow!("convert_quality must be one of low, medium, high"));
     }
@@ -168,6 +177,7 @@ mod tests {
             convert_quality: "medium".to_string(),
             default_convert_format: "h264".to_string(),
             convert_all: true,
+            convert_threads: None,
             upnp: UpnpSettings {
                 enabled: false,
                 discovery_interval_s: 30,

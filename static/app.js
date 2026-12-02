@@ -1544,6 +1544,13 @@ function loadSettings() {
         document.getElementById("convert-quality").value = s.convert_quality;
         document.getElementById("convert-format").value = s.default_convert_format;
         document.getElementById("convert-all").checked = s.convert_all;
+        const maxCpu = s.max_cpu || 2;
+        const auto = maxCpu - 1;
+        const hint = document.getElementById("convert-threads-hint");
+        hint.textContent = `Auto: ${auto} (leave 1 core free). Max ${maxCpu}.`;
+        document.getElementById("convert-threads").max = String(maxCpu);
+        document.getElementById("convert-threads").value = s.convert_threads == null ? "" : s.convert_threads;
+        document.getElementById("convert-threads").placeholder = String(auto);
         document.getElementById("upnp-enabled").checked = s.upnp.enabled;
         document.getElementById("upnp-discovery-interval").value = s.upnp.discovery_interval_s;
         document.getElementById("upnp-server-ip").value = s.upnp.server_ip;
@@ -1567,6 +1574,9 @@ function currentSettingsFormValues() {
         convert_quality: document.getElementById("convert-quality").value,
         default_convert_format: document.getElementById("convert-format").value,
         convert_all: document.getElementById("convert-all").checked,
+        convert_threads: document.getElementById("convert-threads").value
+            ? parseInt(document.getElementById("convert-threads").value, 10)
+            : null,
         upnp: {
             enabled: upnpEnabled,
             discovery_interval_s: parseInt(document.getElementById("upnp-discovery-interval").value, 10),

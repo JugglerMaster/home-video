@@ -2137,6 +2137,8 @@ struct SettingsRequest {
     #[serde(default)]
     pub convert_all: bool,
     #[serde(default)]
+    pub convert_threads: Option<u32>,
+    #[serde(default)]
     pub upnp: UpnpRequest,
 }
 
@@ -2179,6 +2181,7 @@ async fn settings_post(
             new_c.convert_quality = body.convert_quality;
             new_c.default_convert_format = body.default_convert_format;
             new_c.convert_all = body.convert_all;
+            new_c.convert_threads = body.convert_threads;
             new_c.upnp.enabled = body.upnp.enabled;
             new_c.upnp.discovery_interval_s = body.upnp.discovery_interval_s;
             new_c.upnp.server_ip = body.upnp.server_ip.trim().to_string();
@@ -2222,6 +2225,10 @@ async fn settings_get(State(state): State<AppState>, req: Request<Body>) -> Resp
                 "convert_quality": c.convert_quality,
                 "default_convert_format": c.default_convert_format,
                 "convert_all": c.convert_all,
+                "convert_threads": c.convert_threads,
+                "max_cpu": std::thread::available_parallelism()
+                    .map(|n| n.get() as u32)
+                    .unwrap_or(1),
                 "upnp": {
                     "enabled": c.upnp.enabled,
                     "discovery_interval_s": c.upnp.discovery_interval_s,
@@ -3073,6 +3080,7 @@ mod tests {
             convert_quality: "medium".to_string(),
             default_convert_format: "h264".to_string(),
             convert_all: true,
+                        convert_threads: None,
             upnp: config::UpnpSettings {
                 enabled: false,
                 discovery_interval_s: 30,
@@ -3138,6 +3146,7 @@ mod tests {
             convert_quality: "medium".to_string(),
             default_convert_format: "h264".to_string(),
             convert_all: true,
+                        convert_threads: None,
             upnp: config::UpnpSettings {
                 enabled: false,
                 discovery_interval_s: 30,
@@ -3454,6 +3463,7 @@ mod tests {
             convert_quality: "medium".to_string(),
             default_convert_format: "h264".to_string(),
             convert_all: true,
+                        convert_threads: None,
             upnp: config::UpnpSettings {
                 enabled: false,
                 discovery_interval_s: 30,
@@ -3628,6 +3638,7 @@ mod tests {
             convert_quality: "medium".to_string(),
             default_convert_format: "h264".to_string(),
             convert_all: true,
+                        convert_threads: None,
             upnp: config::UpnpSettings {
                 enabled: false,
                 discovery_interval_s: 30,
@@ -3683,6 +3694,7 @@ mod tests {
             convert_quality: "medium".to_string(),
             default_convert_format: "h264".to_string(),
             convert_all: true,
+                        convert_threads: None,
             upnp: config::UpnpSettings {
                 enabled: false,
                 discovery_interval_s: 30,

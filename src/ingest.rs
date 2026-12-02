@@ -58,6 +58,8 @@ pub struct ConvertSettings {
     pub quality: String,
     pub target_format: String,
     pub convert_all: bool,
+    /// Explicit thread count, or None for "auto" (all but one core).
+    pub threads: Option<u32>,
 }
 
 impl ConvertSettings {
@@ -67,6 +69,7 @@ impl ConvertSettings {
             quality: cfg.convert_quality.clone(),
             target_format: cfg.default_convert_format.clone(),
             convert_all: cfg.convert_all,
+            threads: cfg.convert_threads,
         }
     }
 
@@ -107,15 +110,33 @@ impl ConvertSettings {
         } else {
             "libx264"
         };
+        let params_flag = if self.target_format == "hevc" {
+            "-x265-params"
+        } else {
+            "-x264-params"
+        };
+        let threads = self.effective_threads();
         Some(
             [
                 "-c:v", encoder, "-crf", &crf, "-preset", &preset,
+                params_flag, &format!("threads={}", threads),
                 "-c:a", "aac", "-b:a", "192k",
             ]
             .iter()
             .map(|s| s.to_string())
             .collect(),
         )
+    }
+
+    /// Thread count to use: the explicit value, or auto (total cores minus
+    /// one, leaving one core free to serve the server). Floor of 1.
+    pub fn effective_threads(&self) -> u32 {
+        self.threads.unwrap_or_else(|| {
+            let total = std::thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(1);
+            total.saturating_sub(1).max(1)
+        })
     }
 
     /// Whether the target format is a valid conversion target.
@@ -856,6 +877,7 @@ mod tests {
             quality: quality.to_string(),
             target_format: target.to_string(),
             convert_all,
+            threads: None,
         }
     }
 
@@ -895,6 +917,41 @@ mod tests {
     }
 
     #[test]
+    fn convert_args_include_thread_params_with_explicit_count() {
+        let h264 = settings("medium", "h264", true);
+        let h264 = ConvertSettings { threads: Some(2), ..h264.clone() } ;
+        let args = h264.convert_args().unwrap();
+        let i = args.iter().position(|a| a == "-x264-params").unwrap();
+        assert_eq!(args.get(i+1).unwrap(), "threads=2");
+
+        let hevc = settings("medium", "hevc", true);
+        let hevc = ConvertSettings { threads: Some(4), ..hevc.clone() };
+        let args = hevc.convert_args().unwrap();
+        let i = args.iter().position(|a| a == "-x265-params").unwrap();
+        assert_eq!(args.get(i+1).unwrap(), "threads=4");
+    }
+
+    #[test]
+    fn convert_args_default_threads_to_auto() {
+        // None = auto: total-cores-minus-one (>=1).
+        let args = settings("low", "h264", true).convert_args().unwrap();
+        let i = args.iter().position(|a| a == "-x264-params").unwrap();
+        let v = args.get(i+1).unwrap();
+        let n = v.strip_prefix("threads=").unwrap().parse::<u32>().unwrap();
+        let total = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
+        assert!(n >= 1 && n <= total);
+        assert!(n <= total.saturating_sub(1).max(1) || n == 1 || total == 1);
+    }
+
+    #[test]
+    fn effective_threads_respects_explicit_value() {
+        let s = settings("low", "h264", true);
+        assert_eq!(ConvertSettings { threads: Some(3), ..s.clone() }.effective_threads(), 3);
+        assert_eq!(ConvertSettings { threads: None, ..s.clone() }.effective_threads(),
+                   std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1).saturating_sub(1).max(1));
+    }
+
+    #[test]
     fn convert_args_follow_target_format() {
         let h264 = settings("high", "h264", true).convert_args().unwrap();
         assert!(h264.iter().any(|a| a == "libx264"));
@@ -925,6 +982,7 @@ mod tests {
             convert_quality: "high".to_string(),
             default_convert_format: "hevc".to_string(),
             convert_all: false,
+        convert_threads: None,
             upnp: crate::config::UpnpSettings {
                 enabled: false,
                 discovery_interval_s: 30,
@@ -935,6 +993,32 @@ mod tests {
         assert_eq!(settings.quality, "high");
         assert_eq!(settings.target_format, "hevc");
         assert!(!settings.convert_all);
+        assert_eq!(settings.threads, None);
+    }
+
+    #[test]
+    fn from_config_threads_round_trip() {
+        let cfg = crate::config::Config {
+            port: 8080,
+            watch_dirs: vec!["/tmp/watch".to_string()],
+            youtube_download_dir: String::new(),
+            data_dir: "/tmp/data".to_string(),
+            scan_interval_s: 5,
+            anonymous_view: false,
+            admin_password_hash: String::new(),
+            version_check_url: String::new(),
+            convert_quality: "high".to_string(),
+            default_convert_format: "hevc".to_string(),
+            convert_all: false,
+            convert_threads: Some(4),
+            upnp: crate::config::UpnpSettings {
+                enabled: false,
+                discovery_interval_s: 30,
+                server_ip: String::new(),
+            },
+        };
+        let settings = ConvertSettings::from_config(&cfg);
+        assert_eq!(settings.threads, Some(4));
     }
 }
 #[cfg(test)]
