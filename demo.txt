@@ -1,0 +1,2 @@
+read -r -s -p "NAS password: " P
+echo "got: " "$P"

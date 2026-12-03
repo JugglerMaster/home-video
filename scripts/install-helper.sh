@@ -55,7 +55,13 @@ fi
 # passed through an environment variable.
 PASSWORD="${HOME_VIDEO_ADMIN_PASSWORD:-}"
 if [ -z "$PASSWORD" ]; then
-    read -r -s -p "NAS admin password: " PASSWORD; echo
+    # stdin is the curl pipe when this runs via "curl | bash -s" — the
+    # script's own input. The password must come from the terminal instead.
+    if [ -t 0 ]; then
+        read -r -s -p "NAS admin password: " PASSWORD; echo
+    else
+        read -r -s -p "NAS admin password: " PASSWORD < /dev/tty; echo > /dev/tty
+    fi
 fi
 
 export HOME_VIDEO_ADMIN_PASSWORD="$PASSWORD"
