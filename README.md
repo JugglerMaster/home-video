@@ -161,24 +161,40 @@ Enable it in the Admin tab (or `config.json`):
   "token": "<shared-secret>",
   "local_fallback_seconds": 60,
   "lease_seconds": 600,
-  "max_jobs": 1
+  "max_jobs": 1,
+  "local_conversion_allowed": true
 }
 ```
 
 - Jobs are created durably in `conversion_jobs` in the same SQLite DB (`pending` → `leased` → `done` / `failed`).
-- When no worker claims within `local_fallback_seconds`, the NAS converts locally as today.
+- When no worker claims within `local_fallback_seconds`, the NAS converts locally as today — unless `local_conversion_allowed` is `false`, in which case the job is kept pending and the NAS never converts locally.
 - Leased jobs whose lease expires are re-queued by a periodic reaper (30 s).
 - The helper binary is in the same image (`home-video-helper`); it shares the same crate/source modules, so ffmpeg args, quality and threads match the NAS exactly.
 
-Run a worker (same image as the NAS, e.g. `docker compose` on another box, or a plain `debian` box with ffmpeg):
+## Install the helper
+
+One command grabs the script, compiles the helper if needed, writes a systemd
+service and the token env file, and pushes the admin token into the website
+(the token is never printed in plain text — it's visible masked in the Admin
+tab):
 
 ```sh
-home-video-helper --nas-url http://192.168.1.33:8080   --token <same-shared-secret>   --worker-id gpu-rig   --poll-interval 5 [--max-jobs 1] [--once]
+curl -fsSL https://raw.githubusercontent.com/JugglerMaster/home-video/main/scripts/install-helper.sh   | bash -s -- --nas-url http://<nas-host>:8080 [--worker-id <name>]
 ```
 
-The helper claims a pending job → downloads the source → runs the same pipeline → uploads one zip (hls + thumbnail + audio) → posts to `/complete`. The NAS unpacks, writes DB paths, refreshes notifications, deletes the source, and the video becomes playable — identical to a local conversion.
+The script installs `/opt/home-video-helper/bin/home-video-helper` (if missing,
+clones the repo, builds with `cargo`, and installs ffmpeg/cargo if needed),
+writes `/etc/home-video-helper.env` (root-owned `600`), and generates the
+systemd unit `home-video-helper.service`. It then logs in to the NAS website
+with the admin password (prompted, or via `HOME_VIDEO_ADMIN_PASSWORD` in the
+environment) and pushes the token into the website's Remote Compute section.
 
-Cost/benefit: if no helper is running, ingest still converts locally — remote compute is never a hard dependency.
+The helper needs ffmpeg + ffprobe on the box. It accepts `--token`,
+`HOME_VIDEO_HELPER_TOKEN`, or an interactive prompt in a terminal.
+
+Disable local conversion: the Admin tab has a "Disable local conversion on the
+NAS" toggle — when checked, the NAS never converts locally; videos are indexed
+and jobs stay pending until a remote worker claims them.
 
 ## UPnP / Sonos casting (Phase 3)
 

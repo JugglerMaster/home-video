@@ -28,6 +28,10 @@ use home_video::remote_jobs::create_artifact_zip;
 fn helper_settings(quality: &str, fmt: &str, convert_all: bool, threads: Option<u32>) -> ConvertSettings {
     ConvertSettings { quality: quality.to_string(), target_format: fmt.to_string(), convert_all, threads }
 }
+fn stdin_is_terminal() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal()
+}
 
 struct Cli {
     nas_url: String,
@@ -83,7 +87,8 @@ fn parse_cli(args: &[String]) -> anyhow::Result<Cli> {
             }
             "--help" => {
                 println!("home-video-helper — remote compute worker");
-                println!("usage: home-video-helper --nas-url URL --token T --worker-id ID [--work-dir DIR] [--poll-interval S] [--max-jobs N] [--once]");
+                println!("usage: home-video-helper --nas-url URL [--token T | HOME_VIDEO_HELPER_TOKEN] --worker-id ID [--work-dir DIR] [--poll-interval S] [--max-jobs N] [--once]");
+                println!("missing --token: HOME_VIDEO_HELPER_TOKEN, then a terminal prompt");
                 std::process::exit(0);
             }
             other => {
@@ -93,7 +98,25 @@ fn parse_cli(args: &[String]) -> anyhow::Result<Cli> {
         i += 1;
     }
     let nas_url = nas_url.ok_or_else(|| anyhow::anyhow!("--nas-url is required"))?;
-    let token = token.ok_or_else(|| anyhow::anyhow!("--token is required"))?;
+    let token = token
+        .or_else(|| std::env::var("HOME_VIDEO_HELPER_TOKEN").ok().filter(|t| !t.trim().is_empty()))
+        .unwrap_or_else(|| {
+            if stdin_is_terminal() {
+                print!("Enter the remote compute bearer token: ");
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+                line.trim().to_string()
+            } else {
+                String::new()
+            }
+        });
+    if token.trim().is_empty() {
+        anyhow::bail!(
+            "missing token: pass --token T, set HOME_VIDEO_HELPER_TOKEN, or run interactively in a terminal"
+        );
+    }
     let worker_id = worker_id.ok_or_else(|| anyhow::anyhow!("--worker-id is required"))?;
     Ok(Cli {
         nas_url,

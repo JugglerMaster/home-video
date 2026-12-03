@@ -2545,6 +2545,8 @@ struct RemoteComputeRequest {
     pub lease_seconds: u64,
     #[serde(default = "default_max_jobs_req")]
     pub max_jobs: u32,
+    #[serde(default = "default_local_conversion_allowed_req")]
+    pub local_conversion_allowed: bool,
 }
 
 impl Default for RemoteComputeRequest {
@@ -2555,10 +2557,14 @@ impl Default for RemoteComputeRequest {
             local_fallback_seconds: 60,
             lease_seconds: 600,
             max_jobs: 1,
+            local_conversion_allowed: true,
         }
     }
 }
 
+fn default_local_conversion_allowed_req() -> bool {
+    true
+}
 fn default_remote_fallback_s() -> u64 {
     60
 }
@@ -2621,6 +2627,7 @@ async fn settings_post(
             new_c.remote_compute.local_fallback_seconds = body.remote_compute.local_fallback_seconds;
             new_c.remote_compute.lease_seconds = body.remote_compute.lease_seconds;
             new_c.remote_compute.max_jobs = body.remote_compute.max_jobs;
+            new_c.remote_compute.local_conversion_allowed = body.remote_compute.local_conversion_allowed;
             if let Err(e) = config::validate(&new_c) {
                 return json_response(
                     StatusCode::BAD_REQUEST,
@@ -2678,6 +2685,7 @@ async fn settings_get(State(state): State<AppState>, req: Request<Body>) -> Resp
                     "local_fallback_seconds": c.remote_compute.local_fallback_seconds,
                     "lease_seconds": c.remote_compute.lease_seconds,
                     "max_jobs": c.remote_compute.max_jobs,
+                    "local_conversion_allowed": c.remote_compute.local_conversion_allowed,
                 },
             }),
         ),
@@ -4499,6 +4507,7 @@ mod tests {
                 local_fallback_seconds: 5,
                 lease_seconds: 600,
                 max_jobs: 1,
+                local_conversion_allowed: true,
             },
         };
         let state = AppState::new(PathBuf::from("/tmp/nonexistent"), Some(cfg), 8080, Some(db));

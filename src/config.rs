@@ -23,6 +23,9 @@ pub const DEFAULT_VERSION_CHECK_URL: &str =
 /// to claim a job before falling back to local conversion. `lease_seconds`
 /// is the lease duration passed to helpers. `max_jobs` is the cap of concurrent
 /// remote jobs the NAS will run (rarely matters with a single helper).
+/// `local_conversion_allowed` disables the NAS's own ffmpeg/thumbnail/audio
+/// pipeline entirely: when false, the NAS indexes and tracks jobs but never
+/// converts locally — jobs are owned by a remote worker or stay pending.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteComputeSettings {
     #[serde(default)]
@@ -35,6 +38,8 @@ pub struct RemoteComputeSettings {
     pub lease_seconds: u64,
     #[serde(default = "default_max_jobs")]
     pub max_jobs: u32,
+    #[serde(default = "default_local_conversion_allowed")]
+    pub local_conversion_allowed: bool,
 }
 
 fn default_lease_seconds() -> u64 {
@@ -42,6 +47,9 @@ fn default_lease_seconds() -> u64 {
 }
 fn default_max_jobs() -> u32 {
     1
+}
+fn default_local_conversion_allowed() -> bool {
+    true
 }
 
 impl Default for RemoteComputeSettings {
@@ -52,6 +60,7 @@ impl Default for RemoteComputeSettings {
             local_fallback_seconds: 60,
             lease_seconds: default_lease_seconds(),
             max_jobs: default_max_jobs(),
+            local_conversion_allowed: default_local_conversion_allowed(),
         }
     }
 }

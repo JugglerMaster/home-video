@@ -585,13 +585,23 @@ pub async fn ingest(
         }
     };
 
+    // Whether the NAS may convert locally at all (Remote-compute setting).
+    let local_conversion_allowed = {
+        let cfg_guard = state.config.lock().unwrap();
+        match &*cfg_guard {
+            Some(c) => c.remote_compute.local_conversion_allowed,
+            None => true,
+        }
+    };
+
     // Remote-compute branch (docs/plans/remote-compute.md).
     // When enabled, create a durable job row and wait for a worker to claim
     // it. If the worker claims the job during `local_fallback_seconds` the
     // NAS does nothing — the helper runs the whole pipeline and its
     // `/complete` handler writes the paths to the DB. If no worker claims
-    // within the fallback window, the job is deleted and we fall back to the
-    // local pipeline below.
+    // within the fallback window, the job is either deleted and we fall back
+    // to the local pipeline below, or (when `local_conversion_allowed` is
+    // false) kept pending for a worker to claim later.
     let (remote_cfg, remote_enabled) = {
         let cfg_guard = state.config.lock().unwrap();
         match &*cfg_guard {
@@ -646,11 +656,37 @@ pub async fn ingest(
                     deferred: true,
                 }));
             }
-            let db_guard = state.db.lock().unwrap();
-            if let Some(db) = &*db_guard {
-                let _ = db.delete_conversion_jobs_by_video(video_id);
+            if local_conversion_allowed {
+                // No worker claimed within the fallback window — fall back to
+                // local conversion.
+                let db_guard = state.db.lock().unwrap();
+                if let Some(db) = &*db_guard {
+                    let _ = db.delete_conversion_jobs_by_video(video_id);
+                }
+            } else {
+                // Remote compute is on, but the NAS never converts locally —
+                // keep the pending job for a worker to claim later.
+                return Ok(Some(IngestOutcome {
+                    video_id,
+                    playable: false,
+                    error: None,
+                    deferred: true,
+                }));
             }
         }
+    }
+
+    if !local_conversion_allowed {
+        // NAS never converts locally (remote compute only) — the video is
+        // indexed and tracked, but no HLS/thumbnail/audio is produced here.
+        // If remote compute is enabled, the job is kept pending for a worker
+        // to claim it; the video is not failed or deleted by the caller.
+        return Ok(Some(IngestOutcome {
+            video_id,
+            playable: false,
+            error: None,
+            deferred: true,
+        }));
     }
 
     // Serialize conversion (ffmpeg + thumbnail + audio pre-bake) so 2+ at a
@@ -844,6 +880,15 @@ pub async fn retry_conversion(
         }
     };
 
+    // Whether the NAS may convert locally at all (remote compute setting).
+    let local_conversion_allowed = {
+        let cfg_guard = state.config.lock().unwrap();
+        match &*cfg_guard {
+            Some(c) => c.remote_compute.local_conversion_allowed,
+            None => true,
+        }
+    };
+
     // Remote-compute branch (same semantics as the ingest path).
     let (remote_cfg, remote_enabled) = {
         let cfg_guard = state.config.lock().unwrap();
@@ -891,11 +936,33 @@ pub async fn retry_conversion(
                     deferred: true,
                 }));
             }
-            let db_guard = state.db.lock().unwrap();
-            if let Some(db) = &*db_guard {
-                let _ = db.delete_conversion_jobs_by_video(video_id);
+            if local_conversion_allowed {
+                let db_guard = state.db.lock().unwrap();
+                if let Some(db) = &*db_guard {
+                    let _ = db.delete_conversion_jobs_by_video(video_id);
+                }
+            } else {
+                // Remote compute is on, but the NAS never converts locally —
+                // keep the pending job for a worker to claim later.
+                return Ok(Some(IngestOutcome {
+                    video_id,
+                    playable: false,
+                    error: None,
+                    deferred: true,
+                }));
             }
         }
+    }
+
+    if !local_conversion_allowed {
+        // NAS never converts locally (remote compute only) — the video is
+        // indexed and tracked, but no HLS/thumbnail/audio is produced here.
+        return Ok(Some(IngestOutcome {
+            video_id,
+            playable: false,
+            error: None,
+            deferred: true,
+        }));
     }
 
     let _conversion_permit = match state.conversion_semaphore.acquire().await {

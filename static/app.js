@@ -1562,6 +1562,8 @@ function loadSettings() {
         document.getElementById("remote-fallback").value = rc.local_fallback_seconds != null ? rc.local_fallback_seconds : "";
         document.getElementById("remote-lease").value = rc.lease_seconds != null ? rc.lease_seconds : "";
         document.getElementById("remote-max-jobs").value = rc.max_jobs != null ? rc.max_jobs : "";
+        const disableLocal = document.getElementById("remote-disable-local-conversion");
+        if (disableLocal) disableLocal.checked = rc.local_conversion_allowed == null ? false : !rc.local_conversion_allowed;
         refreshRemoteJobs();
     });
 }
@@ -1603,6 +1605,7 @@ function currentSettingsFormValues() {
             max_jobs: document.getElementById("remote-max-jobs").value
                 ? parseInt(document.getElementById("remote-max-jobs").value, 10)
                 : (settings && settings.remote_compute ? settings.remote_compute.max_jobs : 1),
+            local_conversion_allowed: !document.getElementById("remote-disable-local-conversion").checked,
         },
         upnp: {
             enabled: upnpEnabled,

@@ -303,7 +303,14 @@
                         <input id="remote-enabled" type="checkbox" aria-label="Enable remote compute">
                     </div>
                     <p class="token-hint muted small">
-                        Hint: the heavy conversion runs on a local server over the LAN, not on the NAS. Install the compute on that server with the same image as the NAS — a plain box with ffmpeg also works — and run <code>home-video-helper --nas-url http://&lt;nas-host&gt;:8080 --token &lt;this-token&gt; --worker-id &lt;name&gt;</code> (see README). The helper is HTTP-only, never mounts anything on the NAS, and can share the same compute unit as yoto-audio-manager — it's opportunistic and touches nothing else.
+                        Hint: install the compute on the remote box with one command — <code>curl -fsSL https://raw.githubusercontent.com/JugglerMaster/home-video/main/scripts/install-helper.sh | bash -s -- --nas-url http://&lt;nas-host&gt;:8080</code> — it generates a token, shows it in this website, compiles the helper if needed, and installs a systemd service. The helper is HTTP-only and can share the box with anything else — opportunistic, never mounts anything on the NAS.
+                    </p>
+                    <div class="settings-row toggle-row">
+                        <label for="remote-disable-local-conversion">Disable local conversion on the NAS</label>
+                        <input id="remote-disable-local-conversion" type="checkbox" aria-label="Disable local conversion">
+                    </div>
+                    <p class="muted small" style="padding:0 0.75rem; margin:0 0 0.6rem">
+                        When checked, the NAS never runs conversion itself — videos are indexed and jobs stay pending until a remote worker claims them. Leave unchecked to allow the local fallback.
                     </p>
                     <div class="settings-row">
                         <label>Token
