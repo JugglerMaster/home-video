@@ -64,6 +64,7 @@ the SQLite schema. Until complete, all other routes return "not configured".
 | `admin_password_hash` | string | argon2id hash (set by the wizard) |
 | `version_check_url` | string | GitHub Releases check URL |
 | `upnp` | object | Sonos/UPnP casting (see below) |
+| `remote_compute` | object | Opportunistic remote conversion worker (see below) |
 
 ## API routes (axum 0.7)
 
@@ -90,6 +91,13 @@ A literal `{id}` segment never matches, so requests fall through to the
 | `GET` | `/api/speakers` | List discovered speakers (online status) |
 | `POST` | `/api/cast/:video_id/:speaker_id` | Cast a pre-baked audio file to a speaker (admin, `{"volume": 0..100}`) |
 | `GET` | `/audio/:id` | Serve a pre-baked direct audio file (`audio_path`) |
+| `POST` | `/api/remote/jobs/claim` | Worker claim (bearer token) |
+| `GET` | `/api/remote/jobs/:id/source` | Stream the source file to a worker (bearer token) |
+| `POST` | `/api/remote/jobs/:id/progress` | Update progress (lease token) |
+| `POST` | `/api/remote/jobs/:id/heartbeat` | Refresh a lease (lease token) |
+| `POST` | `/api/remote/jobs/:id/complete` | Accept the artifact zip; unpack + DB update (lease token) |
+| `POST` | `/api/remote/jobs/:id/fail` | Mark a job failed (lease token) |
+| `GET` | `/api/remote/jobs` | List live remote jobs (admin) |
 
 A regression test in `src/server.rs` asserts that `GET /api/videos/1` matches
 the specific route (405 with `Allow: POST, DELETE`) rather than the catch-all.
@@ -137,6 +145,40 @@ To update: run `scripts/deploy.sh` on the NAS, or equivalently `git pull &&
 docker compose up -d --build`. The "update available" banner in the Admin
 tab points at the GitHub Releases page.
 
+
+## Remote compute (opportunistic remote conversion)
+
+Heavy ingest conversion (ffmpeg HLS, thumbnail, audio bake) can run on an
+otherwise-idle remote machine instead of the NAS. The NAS remains the source
+of truth (library, windowing, index, playback); the helper is bearer-token
+authenticated over the LAN and never touches the NAS filesystem.
+
+Enable it in the Admin tab (or `config.json`):
+
+```json
+"remote_compute": {
+  "enabled": true,
+  "token": "<shared-secret>",
+  "local_fallback_seconds": 60,
+  "lease_seconds": 600,
+  "max_jobs": 1
+}
+```
+
+- Jobs are created durably in `conversion_jobs` in the same SQLite DB (`pending` → `leased` → `done` / `failed`).
+- When no worker claims within `local_fallback_seconds`, the NAS converts locally as today.
+- Leased jobs whose lease expires are re-queued by a periodic reaper (30 s).
+- The helper binary is in the same image (`home-video-helper`); it shares the same crate/source modules, so ffmpeg args, quality and threads match the NAS exactly.
+
+Run a worker (same image as the NAS, e.g. `docker compose` on another box, or a plain `debian` box with ffmpeg):
+
+```sh
+home-video-helper --nas-url http://192.168.1.33:8080   --token <same-shared-secret>   --worker-id gpu-rig   --poll-interval 5 [--max-jobs 1] [--once]
+```
+
+The helper claims a pending job → downloads the source → runs the same pipeline → uploads one zip (hls + thumbnail + audio) → posts to `/complete`. The NAS unpacks, writes DB paths, refreshes notifications, deletes the source, and the video becomes playable — identical to a local conversion.
+
+Cost/benefit: if no helper is running, ingest still converts locally — remote compute is never a hard dependency.
 
 ## UPnP / Sonos casting (Phase 3)
 

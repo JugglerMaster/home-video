@@ -495,6 +495,15 @@ pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<I
                 sink.clone()
             };
             match ingest_result {
+                Ok(Some(outcome)) if outcome.deferred => {
+                    // Remote compute claimed the job — the worker is running
+                    // the conversion. Leave the job in "Converting" state;
+                    // does NOT delete the source, mark done/failed, or finish
+                    // the job. The /api/remote/jobs/:id/complete handler takes
+                    // over (it sets video_id, status Done, and removes the
+                    // source file).
+                    eprintln!("import job {job_id}: deferred to remote worker — video id {}", outcome.video_id);
+                }
                 Ok(Some(outcome)) => {
                     if outcome.playable {
                         // Success — delete the source file and finish the job.
@@ -773,6 +782,10 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
         sink.clone()
     };
     match ingest_result {
+        Ok(Some(outcome)) if outcome.deferred => {
+            // Remote compute claimed it — leave the job in Converting state.
+            eprintln!("retry job {job_id}: deferred to remote worker — video id {}", outcome.video_id);
+        }
         Ok(Some(outcome)) => {
             if outcome.playable {
                 eprintln!("retry job {job_id}: conversion done — video id {}", outcome.video_id);

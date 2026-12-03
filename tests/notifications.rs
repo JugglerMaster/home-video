@@ -50,6 +50,7 @@ fn make_state(data_dir: PathBuf, db: Db) -> AppState {
                     discovery_interval_s: 30,
                     server_ip: String::new(),
                 },
+                remote_compute: home_video::config::RemoteComputeSettings::default(),
             };
             Arc::new(Mutex::new(Some(cfg)))
         },

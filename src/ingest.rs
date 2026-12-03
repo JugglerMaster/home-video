@@ -491,12 +491,19 @@ pub fn hls(
 
 /// Outcome of a successful ingest — the video's id and whether the HLS step
 /// actually produced a playable playlist (`true`) or failed (`false`).
+///
+/// `deferred` is true when remote compute is enabled and a worker claimed the
+/// job during the fallback window: the video is indexed but HLS/thumbnails/
+/// audio have NOT been produced yet — the helper will. Callers must NOT mark
+/// it failed, must NOT delete the source file, and must NOT remove it from the
+/// queue; the remote complete handler takes over.
 #[derive(Clone, Debug)]
 pub struct IngestOutcome {
     pub video_id: u64,
     pub playable: bool,
     /// The ffmpeg/HLS failure detail when playable is false; None otherwise.
     pub error: Option<String>,
+    pub deferred: bool,
 }
 
 /// Ingest a single video file into the app.
@@ -507,13 +514,6 @@ pub async fn ingest(
     on_progress: Option<std::sync::Arc<std::sync::Mutex<ProgressSnapshot>>>,
     job_id: Option<u64>,
 ) -> Result<Option<IngestOutcome>> {
-    // Serialize conversion (ffmpeg + thumbnail + audio pre-bake) so 2+ at a
-    // time doesn't overwhelm the box; downloads still run concurrently.
-    let _conversion_permit = match state.conversion_semaphore.acquire().await {
-        Ok(p) => Some(p),
-        Err(_) => return Ok(None), // semaphore closed: video is not processable
-    };
-
     let fp = fingerprint(path)?;
 
     // Prefer an explicit title (e.g. from yt-dlp metadata); fall back to the
@@ -583,6 +583,81 @@ pub async fn ingest(
             }
             None => return Err(anyhow::anyhow!("no db in state")),
         }
+    };
+
+    // Remote-compute branch (docs/plans/remote-compute.md).
+    // When enabled, create a durable job row and wait for a worker to claim
+    // it. If the worker claims the job during `local_fallback_seconds` the
+    // NAS does nothing — the helper runs the whole pipeline and its
+    // `/complete` handler writes the paths to the DB. If no worker claims
+    // within the fallback window, the job is deleted and we fall back to the
+    // local pipeline below.
+    let (remote_cfg, remote_enabled) = {
+        let cfg_guard = state.config.lock().unwrap();
+        match &*cfg_guard {
+            Some(c) => (c.remote_compute.clone(), c.remote_compute.enabled && !c.remote_compute.token.trim().is_empty()),
+            None => (Default::default(), false),
+        }
+    };
+
+    if remote_enabled && job_id.is_none() {
+        let need_job = {
+            let db_guard = state.db.lock().unwrap();
+            match &*db_guard {
+                Some(db) => {
+                    if db.get_active_conversion_job(video_id).is_some() {
+                        false
+                    } else {
+                        db.create_conversion_job(video_id).ok().flatten().is_some()
+                    }
+                }
+                None => false,
+            }
+        };
+        if need_job {
+            let fallback = std::time::Duration::from_secs(remote_cfg.local_fallback_seconds);
+            let start = std::time::Instant::now();
+            let mut claimed = false;
+            while start.elapsed() < fallback {
+                // Guard is only needed for the instantaneous read — drop it
+                // before every await so the future stays Send.
+                claimed = {
+                    let db_guard = state.db.lock().unwrap();
+                    match &*db_guard {
+                        Some(db) => db
+                            .get_active_conversion_job(video_id)
+                            .map(|j| j.status == "leased")
+                            .unwrap_or(false),
+                        None => false,
+                    }
+                };
+                if claimed {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            if claimed {
+                // Worker has the job: nothing else to do here. The /complete
+                // handler writes the paths to the DB.
+                return Ok(Some(IngestOutcome {
+                    video_id,
+                    playable: false,
+                    error: None,
+                    deferred: true,
+                }));
+            }
+            let db_guard = state.db.lock().unwrap();
+            if let Some(db) = &*db_guard {
+                let _ = db.delete_conversion_jobs_by_video(video_id);
+            }
+        }
+    }
+
+    // Serialize conversion (ffmpeg + thumbnail + audio pre-bake) so 2+ at a
+    // time doesn't overwhelm the box; downloads still run concurrently.
+    let _conversion_permit = match state.conversion_semaphore.acquire().await {
+        Ok(p) => Some(p),
+        Err(_) => return Ok(None), // semaphore closed: video is not processable
     };
 
     // Process (best-effort: a single bad file must not abort the scan; a
@@ -693,6 +768,7 @@ pub async fn ingest(
         video_id,
         playable: hls_ok,
         error: hls_error,
+        deferred: false,
     }))
 }
 
@@ -743,10 +819,6 @@ pub async fn retry_conversion(
     on_progress: Option<std::sync::Arc<std::sync::Mutex<ProgressSnapshot>>>,
     job_id: Option<u64>,
 ) -> Result<Option<IngestOutcome>> {
-    let _conversion_permit = match state.conversion_semaphore.acquire().await {
-        Ok(p) => Some(p),
-        Err(_) => return Err(anyhow::anyhow!("conversion semaphore closed")),
-    };
     let (source_path, codec) = {
         let db_guard = state.db.lock().unwrap();
         match &*db_guard {
@@ -771,6 +843,66 @@ pub async fn retry_conversion(
             None => return Err(anyhow::anyhow!("not configured")),
         }
     };
+
+    // Remote-compute branch (same semantics as the ingest path).
+    let (remote_cfg, remote_enabled) = {
+        let cfg_guard = state.config.lock().unwrap();
+        match &*cfg_guard {
+            Some(c) => (c.remote_compute.clone(), c.remote_compute.enabled && !c.remote_compute.token.trim().is_empty()),
+            None => (Default::default(), false),
+        }
+    };
+    if remote_enabled && job_id.is_none() {
+        let need_job = {
+            let db_guard = state.db.lock().unwrap();
+            match &*db_guard {
+                Some(db) => {
+                    if db.get_active_conversion_job(video_id).is_some() {
+                        false
+                    } else {
+                        db.create_conversion_job(video_id).ok().flatten().is_some()
+                    }
+                }
+                None => false,
+            }
+        };
+        if need_job {
+            let fallback = std::time::Duration::from_secs(remote_cfg.local_fallback_seconds);
+            let start = std::time::Instant::now();
+            let mut claimed = false;
+            while start.elapsed() < fallback {
+                claimed = {
+                    let db_guard = state.db.lock().unwrap();
+                    match &*db_guard {
+                        Some(db) => db.get_active_conversion_job(video_id)
+                            .map(|j| j.status == "leased").unwrap_or(false),
+                        None => false,
+                    }
+                };
+                if claimed { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            if claimed {
+                // Worker has the job: nothing else to do here.
+                return Ok(Some(IngestOutcome {
+                    video_id,
+                    playable: false,
+                    error: None,
+                    deferred: true,
+                }));
+            }
+            let db_guard = state.db.lock().unwrap();
+            if let Some(db) = &*db_guard {
+                let _ = db.delete_conversion_jobs_by_video(video_id);
+            }
+        }
+    }
+
+    let _conversion_permit = match state.conversion_semaphore.acquire().await {
+        Ok(p) => Some(p),
+        Err(_) => return Err(anyhow::anyhow!("conversion semaphore closed")),
+    };
+
     let data_dir = PathBuf::from(&data_dir);
     let hls_dir = data_dir.join("hls").join(video_id.to_string());
     let thumb_dir = data_dir.join("thumbnails");
@@ -858,6 +990,7 @@ pub async fn retry_conversion(
         video_id,
         playable: hls_ok,
         error: hls_error,
+        deferred: false,
     }))
 }
 
@@ -1005,6 +1138,7 @@ mod tests {
                 discovery_interval_s: 30,
                 server_ip: String::new(),
             },
+            remote_compute: crate::config::RemoteComputeSettings::default(),
         };
         let settings = ConvertSettings::from_config(&cfg);
         assert_eq!(settings.quality, "high");
@@ -1033,6 +1167,7 @@ mod tests {
                 discovery_interval_s: 30,
                 server_ip: String::new(),
             },
+            remote_compute: crate::config::RemoteComputeSettings::default(),
         };
         let settings = ConvertSettings::from_config(&cfg);
         assert_eq!(settings.threads, Some(4));

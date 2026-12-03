@@ -37,6 +37,7 @@ use crate::ingest;
 use crate::import;
 use crate::queue;
 use crate::upnp;
+use crate::ingest::refresh_notification_for_video;
 
 const STATIC_DIR: &str = "./static";
 const CONFIG_PATH_DEFAULT: &str = "./config.json";
@@ -232,6 +233,386 @@ struct LoginRequest {
 // ---------------------------------------------------------------------------
 // Setup routes (S1)
 // ---------------------------------------------------------------------------
+
+/// ─────────────────────────────────────────────────────────────────────────────
+/// Remote compute endpoints (docs/plans/remote-compute.md)
+/// ─────────────────────────────────────────────────────────────────────────────
+
+fn remote_auth_ok(state: &AppState, headers: &axum::http::HeaderMap) -> bool {
+    let cfg_guard = state.config.lock().unwrap();
+    let Some(c) = &*cfg_guard else { return false };
+    if !c.remote_compute.enabled {
+        return false;
+    }
+    let token = c.remote_compute.token.trim();
+    if token.is_empty() {
+        return false;
+    }
+    let header = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    header == format!("Bearer {token}")
+}
+
+#[derive(serde::Deserialize)]
+struct RemoteClaimRequest {
+    worker_id: String,
+}
+
+#[derive(serde::Deserialize)]
+struct RemoteLeaseBody {
+    lease_token: String,
+}
+
+#[derive(serde::Deserialize)]
+struct RemoteProgressRequest {
+    lease_token: String,
+    progress_text: Option<String>,
+    progress_pct: Option<f64>,
+}
+
+#[derive(serde::Deserialize)]
+struct RemoteFailRequest {
+    lease_token: String,
+    error: String,
+}
+
+/// POST /api/remote/jobs/claim → atomically grab a pending job for this worker.
+/// Body: {"worker_id": "..."}
+/// Returns 200 {id, video_id, source_url, codec, duration, lease_expires_at, lease_token,
+/// convert_quality, default_convert_format, convert_all, convert_threads}
+/// or 204 (no job) or 403 (not enabled/unauthorized).
+async fn api_remote_claim(
+    State(state): State<AppState>,
+    req: Request<Body>,
+) -> Response {
+    if !remote_auth_ok(&state, req.headers()) {
+        return json_response(StatusCode::FORBIDDEN, json!({"error": "unauthorized"}));
+    }
+    let body_str = {
+        let bytes = req.into_body().collect().await.map(|b| b.to_bytes()).map(|b| b.to_vec()).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).to_string()
+    };
+    let body: RemoteClaimRequest = serde_json::from_str(&body_str).unwrap_or(RemoteClaimRequest {
+        worker_id: String::new(),
+    });
+    let db_guard = state.db.lock().unwrap();
+    let Some(db) = &*db_guard else {
+        return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}));
+    };
+    let worker_id = body.worker_id.trim().to_string();
+    if worker_id.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, json!({"error": "worker_id required"}));
+    }
+    match db.claim_conversion_job(&worker_id, lease_seconds()) {
+        Ok(Some(job)) => {
+            let cfg = state.config.lock().unwrap();
+            let (quality, fmt, convert_all, threads) = match &*cfg {
+                Some(c) => (
+                    c.convert_quality.clone(),
+                    c.default_convert_format.clone(),
+                    c.convert_all,
+                    c.convert_threads,
+                ),
+                None => ("medium".to_string(), "h264".to_string(), false, None),
+            };
+            let video = db.get_video_by_id(job.video_id).unwrap_or(None);
+            let (codec, duration) = match video {
+                Some(v) => (v.codec.clone(), v.duration),
+                None => (String::new(), 0.0),
+            };
+            let lease_token = job.lease_token.unwrap_or_default();
+            // The source is streamed via GET /api/remote/jobs/{id}/source — the
+            // helper never sees the NAS filesystem.
+            let source_url = format!("/api/remote/jobs/{}/source?lease_token={}", job.id, lease_token);
+            json_response(StatusCode::OK, json!({
+                "id": job.id,
+                "video_id": job.video_id,
+                "source_url": source_url,
+                "codec": codec,
+                "duration": duration,
+                "lease_expires_at": job.lease_expires_at,
+                "lease_token": lease_token,
+                "convert_quality": quality,
+                "default_convert_format": fmt,
+                "convert_all": convert_all,
+                "convert_threads": threads,
+            }))
+        }
+        Ok(None) => json_response(StatusCode::NO_CONTENT, json!({})),
+        Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()})),
+    }
+}
+
+/// GET /api/remote/jobs/:id/source?lease_token=... → stream the source mp4.
+async fn api_remote_source(
+    State(state): State<AppState>,
+    PathExtract(id): PathExtract<u64>,
+    Query(params): Query<std::collections::HashMap<String, String>>,
+    req: Request<Body>,
+) -> Response {
+    if !remote_auth_ok(&state, req.headers()) {
+        return json_response(StatusCode::FORBIDDEN, json!({"error": "unauthorized"}));
+    }
+    let lease_token = params.get("lease_token").cloned().unwrap_or_default();
+    if lease_token.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, json!({"error": "lease_token required"}));
+    }
+    let db_guard = state.db.lock().unwrap();
+    let Some(db) = &*db_guard else {
+        return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}));
+    };
+    let job = match db.leased_job_by_token(id, &lease_token) {
+        Ok(None) => return json_response(StatusCode::NOT_FOUND, json!({"error": "job not found or lease expired"})),
+        Ok(Some(j)) => j,
+        Err(e) => return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()})),
+    };
+    let video = db.get_video_by_id(job.video_id).ok().flatten();
+    let Some(video) = video else {
+        return json_response(StatusCode::NOT_FOUND, json!({"error": "video not found"}));
+    };
+    let src_path = std::path::PathBuf::from(&video.path);
+    if !src_path.exists() {
+        return json_response(StatusCode::NOT_FOUND, json!({"error": "source missing"}));
+    }
+    // Content-Length so the helper can sanity-check the download.
+    let len = std::fs::metadata(&src_path).map(|m| m.len()).unwrap_or(0);
+    let bytes = std::fs::read(&src_path).unwrap_or_default();
+    return match Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("video/mp4"))
+        .header(axum::http::header::CONTENT_LENGTH, axum::http::HeaderValue::from_str(&len.to_string()).unwrap_or(axum::http::HeaderValue::from_static("0")))
+        .body(Body::from(bytes))
+    {
+        Ok(r) => r,
+        Err(_) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": "headers invalid"})),
+    };
+}
+
+/// POST /api/remote/jobs/:id/progress — update progress text + pct.
+async fn api_remote_progress(
+    State(state): State<AppState>,
+    PathExtract(id): PathExtract<u64>,
+    req: Request<Body>,
+) -> Response {
+    if !remote_auth_ok(&state, req.headers()) {
+        return json_response(StatusCode::FORBIDDEN, json!({"error": "unauthorized"}));
+    }
+    let body_str = {
+        let bytes = req.into_body().collect().await.map(|b| b.to_bytes()).map(|b| b.to_vec()).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).to_string()
+    };
+    let body: RemoteProgressRequest = serde_json::from_str(&body_str).unwrap_or(RemoteProgressRequest {
+        lease_token: String::new(), progress_text: None, progress_pct: None,
+    });
+    let db_guard = state.db.lock().unwrap();
+    let Some(db) = &*db_guard else {
+        return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}));
+    };
+    match db.update_conversion_job_progress(id, &body.lease_token, body.progress_text.as_deref(), body.progress_pct) {
+        Ok(Some(job)) => json_response(StatusCode::OK, json!({
+            "ok": true, "progress_text": job.progress_text, "progress_pct": job.progress_pct,
+        })),
+        Ok(None) => json_response(StatusCode::FORBIDDEN, json!({"error": "not leased"})),
+        Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()})),
+    }
+}
+
+/// POST /api/remote/jobs/:id/heartbeat — refresh the lease.
+async fn api_remote_heartbeat(
+    State(state): State<AppState>,
+    PathExtract(id): PathExtract<u64>,
+    req: Request<Body>,
+) -> Response {
+    if !remote_auth_ok(&state, req.headers()) {
+        return json_response(StatusCode::FORBIDDEN, json!({"error": "unauthorized"}));
+    }
+    let body_str = {
+        let bytes = req.into_body().collect().await.map(|b| b.to_bytes()).map(|b| b.to_vec()).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).to_string()
+    };
+    let body: RemoteLeaseBody = serde_json::from_str(&body_str).unwrap_or(RemoteLeaseBody {
+        lease_token: String::new(),
+    });
+    let db_guard = state.db.lock().unwrap();
+    let Some(db) = &*db_guard else {
+        return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}));
+    };
+    match db.heartbeat_conversion_job(id, &body.lease_token, lease_seconds()) {
+        Ok(Some(expires)) => json_response(StatusCode::OK, json!({"ok": true, "lease_expires_at": expires})),
+        Ok(None) => json_response(StatusCode::FORBIDDEN, json!({"error": "not leased"})),
+        Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()})),
+    }
+}
+
+/// POST /api/remote/jobs/:id/complete — zip bundle body. Validates + unpacks
+/// into the data dir, writes the paths to the DB, refreshes the notification,
+/// drops the queue entry, deletes the source file.
+async fn api_remote_complete(
+    State(state): State<AppState>,
+    PathExtract(id): PathExtract<u64>,
+    req: Request<Body>,
+) -> Response {
+    if !remote_auth_ok(&state, req.headers()) {
+        return json_response(StatusCode::FORBIDDEN, json!({"error": "unauthorized"}));
+    }
+    // Lease token is in the header; the zip payload never carries it.
+    let lease_token = header_lease_token(req.headers()).unwrap_or_default();
+    let body_bytes = req
+        .into_body()
+        .collect()
+        .await
+        .map(|b| b.to_bytes())
+        .map(|b| b.to_vec())
+        .unwrap_or_default();
+    if body_bytes.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, json!({"error": "missing zip body"}));
+    }
+    if (body_bytes.len() as u64) > crate::remote_jobs::MAX_TOTAL_BYTES {
+        return json_response(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "bundle too large"}));
+    }
+
+    // Job status + lease validation under one short-lived guard.
+    let job = {
+        let db_guard = state.db.lock().unwrap();
+        let Some(db) = &*db_guard else {
+            return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}));
+        };
+        let job = match db.get_job_by_id(id) {
+            Ok(Some(j)) => j,
+            Ok(None) => return json_response(StatusCode::NOT_FOUND, json!({"error": "job not found"})),
+            Err(e) => return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()})),
+        };
+        if job.status != "leased" {
+            return json_response(StatusCode::FORBIDDEN, json!({"error": "not leased"}));
+        }
+        if lease_token.is_empty() {
+            return json_response(StatusCode::BAD_REQUEST, json!({"error": "lease token header required"}));
+        }
+        match db.leased_job_by_token(id, &lease_token) {
+            Ok(Some(_)) => job,
+            Ok(None) => return json_response(StatusCode::FORBIDDEN, json!({"error": "not leased"})),
+            Err(e) => return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()})),
+        }
+    };
+
+    let cfg_guard = state.config.lock().unwrap();
+    let Some(cfg) = &*cfg_guard else {
+        return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}));
+    };
+    let data_dir = std::path::PathBuf::from(&cfg.data_dir);
+
+    // 2. Unpack — the payload is never trusted (path traversal, sizes, count).
+    let unpacked = match crate::remote_jobs::unpack_artifacts(&body_bytes, &data_dir, job.video_id) {
+        Ok(u) => u,
+        Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+    };
+
+    // 3. Write paths into the DB. The guard is dropped before the notification
+    // refresh re-locks state.db.
+    let m3u8 = unpacked.m3u8_rel.unwrap_or_default();
+    let thumb = unpacked.thumb_rel.unwrap_or_default();
+    let audio = unpacked.audio_rel.unwrap_or_default();
+    {
+        let db_guard = state.db.lock().unwrap();
+        let Some(db) = &*db_guard else {
+            return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}));
+        };
+        if let Err(e) = db.update_paths(job.video_id, &m3u8, &thumb, &audio) {
+            return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()}));
+        }
+    }
+
+    refresh_notification_for_video(&state, job.video_id);
+
+    // 4. Finish the job: mark Done + remove the source file.
+    let video = {
+        let db_guard = state.db.lock().unwrap();
+        let Some(db) = &*db_guard else {
+            return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}));
+        };
+        let _ = db.complete_conversion_job(id, &lease_token);
+        db.get_video_by_id(job.video_id).ok().flatten()
+    };
+    if let Some(v) = video {
+        let src = std::path::PathBuf::from(&v.path);
+        if src.exists() {
+            let _ = std::fs::remove_file(src);
+        }
+    }
+
+    // 5. Clean the in-memory queue for the import job.
+    let mut q = state.queue.lock().unwrap();
+    let _ = q.remove_by_video_id(job.video_id);
+
+    json_response(StatusCode::OK, json!({"ok": true}))
+}
+
+fn header_lease_token(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get("x-lease-token")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+}
+
+/// POST /api/remote/jobs/:id/fail — mark the job failed. What the helper does
+/// when ffmpeg/probe/thumbnail/zip fails.
+async fn api_remote_fail(
+    State(state): State<AppState>,
+    PathExtract(id): PathExtract<u64>,
+    req: Request<Body>,
+) -> Response {
+    if !remote_auth_ok(&state, req.headers()) {
+        return json_response(StatusCode::FORBIDDEN, json!({"error": "unauthorized"}));
+    }
+    let body_str = {
+        let bytes = req.into_body().collect().await.map(|b| b.to_bytes()).map(|b| b.to_vec()).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).to_string()
+    };
+    let body: RemoteFailRequest = serde_json::from_str(&body_str).unwrap_or(RemoteFailRequest {
+        lease_token: String::new(), error: "".to_string(),
+    });
+    let db_guard = state.db.lock().unwrap();
+    let Some(db) = &*db_guard else {
+        return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}));
+    };
+    match db.fail_conversion_job(id, &body.lease_token, &body.error) {
+        Ok(true) => json_response(StatusCode::OK, json!({})),
+        Ok(false) => json_response(StatusCode::FORBIDDEN, json!({"error": "not leased"})),
+        Err(e) => json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()})),
+    }
+}
+
+/// GET /api/remote/jobs → list of conversion jobs (admin view for the UI).
+async fn api_remote_list(
+    State(state): State<AppState>,
+    req: Request<Body>,
+) -> Response {
+    if !is_authenticated(&state, &req) {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
+    }
+    let cfg_guard = state.config.lock().unwrap();
+    let Some(c) = &*cfg_guard else {
+        return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}));
+    };
+    if !c.remote_compute.enabled {
+        return json_response(StatusCode::OK, json!({"enabled": false, "jobs": []}));
+    }
+    let db_guard = state.db.lock().unwrap();
+    let jobs = match &*db_guard {
+        Some(db) => db.list_conversion_jobs().unwrap_or_default(),
+        None => Vec::new(),
+    };
+    json_response(StatusCode::OK, json!({"enabled": true, "jobs": jobs}))
+}
+
+fn lease_seconds() -> u64 {
+    600
+}
+
+/// GET /api/remote/jobs/:id → single job (used by /api/remote/jobs/claim).
+/// Not needed elsewhere but handy for the UI.
 
 /// GET /setup → the setup wizard form.
 async fn setup_get() -> Response {
@@ -2064,6 +2445,14 @@ async fn thumbnail_file(State(state): State<AppState>, PathExtract(path): PathEx
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Mask a secret for safe display (shows only the last 4 chars).
+fn mask_secret(secret: &str) -> String {
+    if secret.len() <= 4 {
+        return "••••••••".to_string();
+    }
+    format!("…{}", &secret[secret.len() - 4..])
+}
+
 /// GET /api/version → current + latest version (notify-only).
 /// Admin-only.
 async fn version(
@@ -2140,6 +2529,44 @@ struct SettingsRequest {
     pub convert_threads: Option<u32>,
     #[serde(default)]
     pub upnp: UpnpRequest,
+    #[serde(default)]
+    pub remote_compute: RemoteComputeRequest,
+}
+
+#[derive(Deserialize)]
+struct RemoteComputeRequest {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default = "default_remote_fallback_s")]
+    pub local_fallback_seconds: u64,
+    #[serde(default = "default_lease_seconds_req")]
+    pub lease_seconds: u64,
+    #[serde(default = "default_max_jobs_req")]
+    pub max_jobs: u32,
+}
+
+impl Default for RemoteComputeRequest {
+    fn default() -> Self {
+        RemoteComputeRequest {
+            enabled: false,
+            token: String::new(),
+            local_fallback_seconds: 60,
+            lease_seconds: 600,
+            max_jobs: 1,
+        }
+    }
+}
+
+fn default_remote_fallback_s() -> u64 {
+    60
+}
+fn default_lease_seconds_req() -> u64 {
+    600
+}
+fn default_max_jobs_req() -> u32 {
+    1
 }
 
 fn default_convert_quality() -> String {
@@ -2185,6 +2612,15 @@ async fn settings_post(
             new_c.upnp.enabled = body.upnp.enabled;
             new_c.upnp.discovery_interval_s = body.upnp.discovery_interval_s;
             new_c.upnp.server_ip = body.upnp.server_ip.trim().to_string();
+            new_c.remote_compute.enabled = body.remote_compute.enabled;
+            // An empty or unchanged (masked) token keeps the existing token.
+            let token_trimmed = body.remote_compute.token.trim();
+            if !token_trimmed.is_empty() && token_trimmed != mask_secret(&c.remote_compute.token) {
+                new_c.remote_compute.token = token_trimmed.to_string();
+            }
+            new_c.remote_compute.local_fallback_seconds = body.remote_compute.local_fallback_seconds;
+            new_c.remote_compute.lease_seconds = body.remote_compute.lease_seconds;
+            new_c.remote_compute.max_jobs = body.remote_compute.max_jobs;
             if let Err(e) = config::validate(&new_c) {
                 return json_response(
                     StatusCode::BAD_REQUEST,
@@ -2236,6 +2672,13 @@ async fn settings_get(State(state): State<AppState>, req: Request<Body>) -> Resp
                 },
                 "playback_supported_formats": ingest::PLAYBACK_SUPPORTED_FORMATS.to_vec(),
                 "convert_target_formats": ingest::CONVERT_TARGET_FORMATS.to_vec(),
+                "remote_compute": {
+                    "enabled": c.remote_compute.enabled,
+                    "token": mask_secret(&c.remote_compute.token),
+                    "local_fallback_seconds": c.remote_compute.local_fallback_seconds,
+                    "lease_seconds": c.remote_compute.lease_seconds,
+                    "max_jobs": c.remote_compute.max_jobs,
+                },
             }),
         ),
         None => json_response(
@@ -2908,6 +3351,13 @@ fn build_router(state: AppState) -> Router {
             "/api/settings",
             get(settings_get).post(settings_post),
         )
+        .route("/api/remote/jobs/claim", post(api_remote_claim))
+        .route("/api/remote/jobs/:id/source", get(api_remote_source))
+        .route("/api/remote/jobs/:id/progress", post(api_remote_progress))
+        .route("/api/remote/jobs/:id/heartbeat", post(api_remote_heartbeat))
+        .route("/api/remote/jobs/:id/complete", post(api_remote_complete))
+        .route("/api/remote/jobs/:id/fail", post(api_remote_fail))
+        .route("/api/remote/jobs", get(api_remote_list))
         .route("/api/conversions", get(list_conversions))
         .route("/api/unplayable", get(list_unplayable))
         .route("/api/speakers", get(list_speakers))
@@ -2996,6 +3446,24 @@ pub async fn run() -> anyhow::Result<()> {
         }
     });
 
+    // Background remote-compute reaper: requeue jobs whose lease expired
+    // (the worker died, crashed or never heartbeated). Every 30s.
+    let reaper_state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            let _ = reaper_state.db.lock().unwrap()
+                .as_ref()
+                .map(|db| {
+                    match db.requeue_expired_jobs() {
+                        Ok(n) if n > 0 => println!("remote compute: requeued {n} expired job(s)"),
+                        Ok(_) => {}
+                        Err(e) => eprintln!("remote compute reaper error: {e}"),
+                    }
+                });
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+
     // Background UPnP discovery: refreshes the speaker store every
     // discovery_interval_s while UPnP is enabled.
     let discovery_state = state.clone();
@@ -3064,6 +3532,7 @@ pub async fn run() -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use axum::http::header::ALLOW;
+    use std::path::Path;
     use tower::ServiceExt;
     use crate::db::Video;
 
@@ -3086,6 +3555,7 @@ mod tests {
                 discovery_interval_s: 30,
                 server_ip: String::new(),
             },
+            remote_compute: config::RemoteComputeSettings::default(),
         };
         AppState::new(PathBuf::from("/tmp/nonexistent"), Some(cfg), 8080, None)
     }
@@ -3152,6 +3622,7 @@ mod tests {
                 discovery_interval_s: 30,
                 server_ip: String::new(),
             },
+            remote_compute: config::RemoteComputeSettings::default(),
         };
         let state = AppState::new(
             PathBuf::from("/tmp/nonexistent"),
@@ -3469,6 +3940,7 @@ mod tests {
                 discovery_interval_s: 30,
                 server_ip: String::new(),
             },
+            remote_compute: config::RemoteComputeSettings::default(),
         };
         let state = AppState::new(
             PathBuf::from("/tmp/nonexistent"),
@@ -3644,6 +4116,7 @@ mod tests {
                 discovery_interval_s: 30,
                 server_ip: String::new(),
             },
+            remote_compute: config::RemoteComputeSettings::default(),
         };
         let state = AppState::new(
             PathBuf::from("/tmp/nonexistent"),
@@ -3700,6 +4173,7 @@ mod tests {
                 discovery_interval_s: 30,
                 server_ip: String::new(),
             },
+            remote_compute: config::RemoteComputeSettings::default(),
         };
         let state = AppState::new(
             PathBuf::from("/tmp/nonexistent"),
@@ -3982,5 +4456,191 @@ mod tests {
         let id = insert_sample(&state, "Alpha", "fp-a").await;
         let resp = delete_call(&state, id, "").await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Remote compute endpoints
+    // ────────────────────────────────────────────────────────────────────────
+
+    fn remote_state(data_dir: PathBuf) -> (AppState, u64, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let db = Db::new(&db_path).unwrap();
+        db.create_schema().unwrap();
+        let src = data_dir.join("src.mp4");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(&src, b"fake-mp4-bytes").unwrap();
+        let mut video = sample_video("Remote Alpha", "fp-remote-a");
+        video.path = src.to_string_lossy().to_string();
+        video.duration = 2.0;
+        video.codec = "h264".to_string();
+        let video_id = db.insert_video(&video).unwrap();
+        let cfg = config::Config {
+            port: 8080,
+            watch_dirs: vec![],
+            youtube_download_dir: String::new(),
+            data_dir: data_dir.to_string_lossy().to_string(),
+            scan_interval_s: 5,
+            anonymous_view: true,
+            admin_password_hash: String::new(),
+            version_check_url: String::new(),
+            convert_quality: "medium".to_string(),
+            default_convert_format: "h264".to_string(),
+            convert_all: true,
+            convert_threads: None,
+              upnp: config::UpnpSettings {
+                enabled: false,
+                discovery_interval_s: 30,
+                server_ip: String::new(),
+            },
+            remote_compute: config::RemoteComputeSettings {
+                enabled: true,
+                token: "test-remote-token".to_string(),
+                local_fallback_seconds: 5,
+                lease_seconds: 600,
+                max_jobs: 1,
+            },
+        };
+        let state = AppState::new(PathBuf::from("/tmp/nonexistent"), Some(cfg), 8080, Some(db));
+        (state, video_id, dir)
+    }
+
+    fn make_zip(hls_dir: &Path, video_id: u64, thumb: Option<&Path>, audio: Option<&Path>) -> Vec<u8> {
+        crate::remote_jobs::create_artifact_zip(hls_dir, video_id, thumb, audio).unwrap()
+    }
+
+
+    async fn remote_call(state: &AppState, method: &str, uri: &str, body: Vec<u8>, headers: &[(&str, &str)]) -> Response {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers.iter() {
+            builder = builder.header(*name, *value);
+        }
+        let req = builder.body(Body::from(body)).unwrap();
+        build_router(state.clone())
+            .oneshot(req)
+            .await
+            .unwrap()
+    }
+
+    async fn remote_json(state: &AppState, method: &str, uri: &str, body: &str, headers: &[(&str, &str)]) -> Response {
+        remote_call(state, method, uri, body.as_bytes().to_vec(), headers).await
+    }
+
+    #[tokio::test]
+    async fn remote_claim_rejects_missing_bearer() {
+        let (state, _video_id, _dir) = remote_state(PathBuf::from("/tmp/hv-remote-claim-missing"));
+        let resp = remote_json(&state, "POST", "/api/remote/jobs/claim", "{}", &[]).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn remote_claim_rejects_wrong_bearer() {
+        let (state, _video_id, _dir) = remote_state(PathBuf::from("/tmp/hv-remote-claim-wrong"));
+        let resp = remote_json(&state, "POST", "/api/remote/jobs/claim", r#"{"worker_id":"w1"}"#, &[("authorization", "Bearer wrong-token")]).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn remote_claim_and_heartbeat_and_complete() {
+        let (state, _video_id, _dir) = remote_state(PathBuf::from("/tmp/hv-remote-complete"));
+        let data_dir = PathBuf::from("/tmp/hv-remote-complete");
+        // create the job
+        let job_id = state.db.lock().unwrap().as_ref().unwrap().create_conversion_job(_video_id).unwrap().unwrap();
+
+                let claim_resp = remote_json(&state, "POST", "/api/remote/jobs/claim", r#"{"worker_id":"w1"}"#, &[("authorization", "Bearer test-remote-token")]).await;
+                assert_eq!(claim_resp.status(), StatusCode::OK);
+                let claim_body: serde_json::Value = serde_json::from_slice(&http_body(claim_resp).await).unwrap();
+                assert_eq!(claim_body["id"], serde_json::Value::from(job_id));
+        let lease_token = claim_body["lease_token"].as_str().unwrap().to_string();
+
+        // heartbeat with the lease token
+                let hb_resp = remote_json(&state, "POST", &format!("/api/remote/jobs/{job_id}/heartbeat"),
+            &serde_json::json!({"lease_token": lease_token}).to_string(),
+            &[("authorization", "Bearer test-remote-token")]).await;
+        assert_eq!(hb_resp.status(), StatusCode::OK);
+
+        // source stream
+                let source_url = claim_body["source_url"].as_str().unwrap().to_string();
+                        let src_resp = remote_call(&state, "GET", &source_url, vec![], &[("authorization", "Bearer test-remote-token")]).await;
+                assert_eq!(src_resp.status(), StatusCode::OK);
+
+        // build a zip: hls dir with playlist + one seg, thumb, audio
+        let hls_dir = data_dir.join("hls").join(_video_id.to_string());
+        std::fs::create_dir_all(&hls_dir).unwrap();
+        std::fs::write(hls_dir.join("playlist.m3u8"), b"m3u8-content").unwrap();
+        std::fs::write(hls_dir.join("seg-1.ts"), b"ts-content").unwrap();
+        std::fs::create_dir_all(data_dir.join("thumbnails")).unwrap();
+        std::fs::write(data_dir.join("thumbnails").join(format!("{_video_id}.jpg")), b"jpg").unwrap();
+        std::fs::create_dir_all(data_dir.join("audio")).unwrap();
+        std::fs::write(data_dir.join("audio").join(format!("{_video_id}.m4a")), b"m4a").unwrap();
+        let zip_bytes = make_zip(&hls_dir, _video_id, Some(&data_dir.join("thumbnails").join(format!("{_video_id}.jpg"))), Some(&data_dir.join("audio").join(format!("{_video_id}.m4a"))));
+
+        // complete
+                        let complete_resp = remote_call(&state, "POST", &format!("/api/remote/jobs/{job_id}/complete"),
+            zip_bytes,
+            &[("authorization", "Bearer test-remote-token"), ("x-lease-token", lease_token.as_str())]).await;
+                assert_eq!(complete_resp.status(), StatusCode::OK);
+
+        // paths written to DB + source file removed
+        let video = state.db.lock().unwrap().as_ref().unwrap().get_video_by_id(_video_id).unwrap().unwrap();
+        assert!(!video.hls_m3u8.is_empty());
+        assert!(!video.thumbnail_path.is_empty());
+        assert!(!video.audio_path.is_empty());
+        assert!(!std::path::Path::new(&video.path).exists());
+    }
+
+    #[tokio::test]
+    async fn remote_complete_rejects_invalid_lease_token() {
+        let (state, _video_id, _dir) = remote_state(PathBuf::from("/tmp/hv-remote-complete-invalid"));
+        let data_dir = PathBuf::from("/tmp/hv-remote-complete-invalid");
+        let job_id = state.db.lock().unwrap().as_ref().unwrap().create_conversion_job(_video_id).unwrap().unwrap();
+        let claim_resp = remote_json(&state, "POST", "/api/remote/jobs/claim", r#"{"worker_id":"w1"}"#, &[("authorization", "Bearer test-remote-token")]).await;
+        assert_eq!(claim_resp.status(), StatusCode::OK);
+        let claim_body: serde_json::Value = serde_json::from_slice(&http_body(claim_resp).await).unwrap();
+        let lease_token = claim_body["lease_token"].as_str().unwrap().to_string();
+        assert!(!lease_token.is_empty());
+
+        let hls_dir = data_dir.join("hls").join(_video_id.to_string());
+        std::fs::create_dir_all(&hls_dir).unwrap();
+        std::fs::write(hls_dir.join("playlist.m3u8"), b"m3u8").unwrap();
+        std::fs::write(hls_dir.join("seg-1.ts"), b"ts").unwrap();
+        let zip_bytes = make_zip(&hls_dir, _video_id, None, None);
+        let complete_resp = remote_call(&state, "POST", &format!("/api/remote/jobs/{job_id}/complete"),
+            zip_bytes,
+            &[("authorization", "Bearer test-remote-token"), ("x-lease-token", "wrong-token-abc")]).await;
+        assert_eq!(complete_resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn remote_fail_rejects_invalid_lease_token() {
+        let (state, _video_id, _dir) = remote_state(PathBuf::from("/tmp/hv-remote-fail-invalid"));
+        let job_id = state.db.lock().unwrap().as_ref().unwrap().create_conversion_job(_video_id).unwrap().unwrap();
+        let claim_resp = remote_json(&state, "POST", "/api/remote/jobs/claim", r#"{"worker_id":"w1"}"#, &[("authorization", "Bearer test-remote-token")]).await;
+        assert_eq!(claim_resp.status(), StatusCode::OK);
+
+        let fail_resp = remote_json(&state, "POST", &format!("/api/remote/jobs/{job_id}/fail"),
+            &serde_json::json!({"lease_token": "wrong-token", "error": "boom"}).to_string(),
+            &[("authorization", "Bearer test-remote-token")]).await;
+        assert_eq!(fail_resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn remote_fail_with_valid_lease_succeeds() {
+        let (state, _video_id, _dir) = remote_state(PathBuf::from("/tmp/hv-remote-fail-valid"));
+        let job_id = state.db.lock().unwrap().as_ref().unwrap().create_conversion_job(_video_id).unwrap().unwrap();
+        let claim_resp = remote_json(&state, "POST", "/api/remote/jobs/claim", r#"{"worker_id":"w1"}"#, &[("authorization", "Bearer test-remote-token")]).await;
+        let claim_body: serde_json::Value = serde_json::from_slice(&http_body(claim_resp).await).unwrap();
+        let lease_token = claim_body["lease_token"].as_str().unwrap().to_string();
+
+        let fail_resp = remote_json(&state, "POST", &format!("/api/remote/jobs/{job_id}/fail"),
+            &serde_json::json!({"lease_token": lease_token, "error": "ffmpeg died"}).to_string(),
+            &[("authorization", "Bearer test-remote-token")]).await;
+        assert_eq!(fail_resp.status(), StatusCode::OK);
+        let job = state.db.lock().unwrap().as_ref().unwrap().get_job_by_id(job_id).unwrap().unwrap();
+        assert_eq!(job.status, "failed");
+    }
+
+    async fn http_body(resp: Response) -> Vec<u8> {
+        resp.into_body().collect().await.map(|c| c.to_bytes()).map(|b| b.to_vec()).unwrap_or_default()
     }
 }

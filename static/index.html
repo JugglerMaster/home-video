@@ -296,6 +296,38 @@
                         <p>Conversion target formats: <span id="target-formats"></span></p>
                     </div>
                 </div>
+                <h3>Remote compute (NAS offload)</h3>
+                <div id="remote-compute-settings" class="settings-group">
+                    <div class="settings-row toggle-row">
+                        <label for="remote-enabled">Enable remote compute</label>
+                        <input id="remote-enabled" type="checkbox" aria-label="Enable remote compute">
+                    </div>
+                    <div class="settings-row">
+                        <label>Token
+                            <input id="remote-token" type="password" placeholder="leave blank to keep existing" aria-label="Remote compute bearer token">
+                            <span class="muted small" id="remote-token-hint"></span>
+                        </label>
+                    </div>
+                    <div class="settings-row">
+                        <label>Local fallback (seconds)
+                            <input id="remote-fallback" type="number" min="1" step="5" placeholder="60" aria-label="Local fallback seconds">
+                        </label>
+                    </div>
+                    <div class="settings-row">
+                        <label>Lease seconds
+                            <input id="remote-lease" type="number" min="1" step="10" placeholder="600" aria-label="Lease seconds">
+                        </label>
+                    </div>
+                    <div class="settings-row">
+                        <label>Max jobs in flight
+                            <input id="remote-max-jobs" type="number" min="1" step="1" placeholder="1" aria-label="Max jobs in flight">
+                        </label>
+                    </div>
+                    <div class="settings-info">
+                        <p id="remote-workers-status" class="muted small"></p>
+                        <ul id="remote-jobs" class="muted small"></ul>
+                    </div>
+                </div>
                 <h3>UPnP / Sonos casting</h3>
                 <div id="upnp-settings" class="settings-group">
                     <div class="settings-row toggle-row">

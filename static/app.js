@@ -1556,6 +1556,14 @@ function loadSettings() {
         document.getElementById("upnp-server-ip").value = s.upnp.server_ip;
         document.getElementById("playback-formats").textContent = s.playback_supported_formats.join(", ");
         document.getElementById("target-formats").textContent = s.convert_target_formats.join(", ");
+        const rc = s.remote_compute || { enabled: false };
+        document.getElementById("remote-enabled").checked = !!rc.enabled;
+        document.getElementById("remote-token").value = "";
+        document.getElementById("remote-token-hint").textContent = rc.token || "no token set";
+        document.getElementById("remote-fallback").value = rc.local_fallback_seconds != null ? rc.local_fallback_seconds : "";
+        document.getElementById("remote-lease").value = rc.lease_seconds != null ? rc.lease_seconds : "";
+        document.getElementById("remote-max-jobs").value = rc.max_jobs != null ? rc.max_jobs : "";
+        refreshRemoteJobs();
     });
 }
 
@@ -1577,12 +1585,46 @@ function currentSettingsFormValues() {
         convert_threads: document.getElementById("convert-threads").value
             ? parseInt(document.getElementById("convert-threads").value, 10)
             : null,
+        remote_compute: {
+            enabled: document.getElementById("remote-enabled").checked,
+            token: document.getElementById("remote-token").value,
+            local_fallback_seconds: document.getElementById("remote-fallback").value
+                ? parseInt(document.getElementById("remote-fallback").value, 10)
+                : (settings && settings.remote_compute ? settings.remote_compute.local_fallback_seconds : 60),
+            lease_seconds: document.getElementById("remote-lease").value
+                ? parseInt(document.getElementById("remote-lease").value, 10)
+                : (settings && settings.remote_compute ? settings.remote_compute.lease_seconds : 600),
+            max_jobs: document.getElementById("remote-max-jobs").value
+                ? parseInt(document.getElementById("remote-max-jobs").value, 10)
+                : (settings && settings.remote_compute ? settings.remote_compute.max_jobs : 1),
+        },
         upnp: {
             enabled: upnpEnabled,
             discovery_interval_s: parseInt(document.getElementById("upnp-discovery-interval").value, 10),
             server_ip: upnpEnabled ? serverIp : ""
         }
     };
+}
+
+function refreshRemoteJobs() {
+    fetchJson("/api/remote/jobs").then(function (payload) {
+        const status = document.getElementById("remote-workers-status");
+        const list = document.getElementById("remote-jobs");
+        if (status) status.textContent = payload.enabled ? "Remote compute enabled — jobs below." : "Remote compute disabled.";
+        if (list) {
+            list.innerHTML = "";
+            (payload.jobs || []).forEach(function (j) {
+                const li = document.createElement("li");
+                li.textContent = "Job " + j.id + " — " + (j.status || "pending") +
+                    (j.worker_id ? " (" + esc(j.worker_id) + ")" : "") +
+                    (j.progress_text ? ": " + esc(j.progress_text) : "");
+                list.appendChild(li);
+            });
+        }
+    }).catch(function () {
+        const status = document.getElementById("remote-workers-status");
+        if (status) status.textContent = "";
+    });
 }
 
 // Save a modified copy of the current settings (the API expects a full object).

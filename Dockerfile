@@ -38,6 +38,9 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY --from=builder /build/target/release/home-video ./home-video
+# Remote-compute helper (docs/plans/remote-compute.md): second binary in the
+# same image, used by an opportunistic remote worker.
+COPY --from=builder /build/target/release/home-video-helper ./home-video-helper
 # Static UI served by the app (Library / Video / Playlist / Admin tabs).
 COPY static ./static
 

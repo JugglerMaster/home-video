@@ -9,6 +9,7 @@ mod hls;
 mod import;
 mod queue;
 mod ingest;
+mod remote_jobs;
 mod server;
 mod upnp;
 

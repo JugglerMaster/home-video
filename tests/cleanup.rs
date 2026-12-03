@@ -38,6 +38,7 @@ fn make_fs(dir: &Path) -> Config {
         convert_all: true,
         convert_threads: None,
         upnp: UpnpSettings { enabled: false, discovery_interval_s: 30, server_ip: String::new() },
+        remote_compute: home_video::config::RemoteComputeSettings::default(),
     }
 }
 

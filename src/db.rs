@@ -9,6 +9,7 @@
 use std::time::SystemTime;
 
 use rusqlite::{params, Connection};
+use rand::Rng;
 use serde::Serialize;
 
 /// Normalize a comma-separated tags string into a sorted, deduplicated,
@@ -68,6 +69,29 @@ pub struct Video {
     pub playback_position: f64,
     pub favorite: bool,
     pub audio_path: String,
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+}
+
+/// A remote conversion job — the unit of work a remote helper will lease and run.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RemoteConversionJob {
+    pub id: u64,
+    pub video_id: u64,
+    pub status: String,
+    pub worker_id: Option<String>,
+    pub lease_token: Option<String>,
+    pub lease_expires_at: Option<i64>,
+    pub progress_text: Option<String>,
+    pub progress_pct: Option<f64>,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 fn now() -> String {
@@ -174,6 +198,19 @@ impl Db {
                 position   INTEGER NOT NULL,
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (video_id) REFERENCES videos(id) ON DELETE CASCADE
+            ); CREATE TABLE IF NOT EXISTS conversion_jobs (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                video_id      INTEGER NOT NULL,
+                status        TEXT NOT NULL DEFAULT 'pending',
+                worker_id     TEXT,
+                lease_token   TEXT UNIQUE,
+                lease_expires_at INTEGER,
+                progress_text TEXT,
+                progress_pct  REAL,
+                error         TEXT,
+                created_at    TEXT NOT NULL,
+                updated_at    TEXT NOT NULL,
+                FOREIGN KEY (video_id) REFERENCES videos(id) ON DELETE CASCADE
             ); CREATE TABLE IF NOT EXISTS notifications (
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
                 video_id        INTEGER NULL,
@@ -195,6 +232,8 @@ impl Db {
         self.add_column_if_missing("videos", "audio_path", "TEXT")?;
         // Create indexes (after migration, so existing DBs have the columns).
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_queue_video ON queue(video_id)", [])?;
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_conversion_jobs_video ON conversion_jobs(video_id)", [])?;
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_conversion_jobs_expires ON conversion_jobs(lease_expires_at)", [])?;
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_favorite ON videos(favorite)", [])?;
         // Notifications: one row per video (or per orphan job) so dismissal is
         // persisted server-side and both notification surfaces load the same
@@ -479,6 +518,263 @@ impl Db {
             params![video_id],
         )?;
         Ok(n as u64)
+    }
+
+    /// Create a conversion job for a video (if none is active/pending).
+    /// Returns the new row id, or `None` if a live job already exists.
+    pub fn create_conversion_job(&self, video_id: u64) -> anyhow::Result<Option<u64>> {
+        let existing = self.get_active_conversion_job(video_id);
+        if existing.is_some() {
+            return Ok(None);
+        }
+        let now = now();
+        self.conn.execute(
+            "INSERT INTO conversion_jobs (video_id, status, lease_token, lease_expires_at, created_at, updated_at) VALUES (?1, 'pending', NULL, NULL, ?2, ?2)",
+            params![video_id, now],
+        )?;
+        Ok(Some(self.conn.last_insert_rowid() as u64))
+    }
+
+    /// The live (pending or leased) job for a video.
+    pub fn get_active_conversion_job(&self, video_id: u64) -> Option<RemoteConversionJob> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, video_id, status, worker_id, lease_token, lease_expires_at, progress_text, progress_pct, error, created_at, updated_at FROM conversion_jobs WHERE video_id = ?1 AND status IN ('pending','leased')"
+        ).ok()?;
+        let rows = stmt.query_map(params![video_id], |row| {
+            Ok(RemoteConversionJob {
+                id: row.get(0)?,
+                video_id: row.get(1)?,
+                status: row.get(2)?,
+                worker_id: row.get::<_, Option<String>>(3)?,
+                lease_token: row.get::<_, Option<String>>(4)?,
+                lease_expires_at: row.get::<_, Option<i64>>(5)?,
+                progress_text: row.get::<_, Option<String>>(6)?,
+                progress_pct: row.get::<_, Option<f64>>(7)?,
+                error: row.get::<_, Option<String>>(8)?,
+                created_at: row.get(9)?,
+                updated_at: row.get(10)?,
+            })
+        }).ok()?;
+        let mut out = None;
+        for r in rows { out = Some(r.ok()?); }
+        out
+    }
+
+    /// Claim the oldest pending job for any video — lease it and return it.
+    /// Returns `None` when there is no pending job.
+    pub fn claim_conversion_job(&self, worker_id: &str, lease_seconds: u64) -> anyhow::Result<Option<RemoteConversionJob>> {
+        // Oldest pending job.
+        let best: Option<RemoteConversionJob> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, video_id, status, worker_id, lease_token, lease_expires_at, progress_text, progress_pct, error, created_at, updated_at FROM conversion_jobs WHERE status = 'pending' ORDER BY id ASC LIMIT 1"
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(RemoteConversionJob {
+                    id: row.get(0)?,
+                    video_id: row.get(1)?,
+                    status: row.get(2)?,
+                    worker_id: row.get::<_, Option<String>>(3)?,
+                    lease_token: row.get::<_, Option<String>>(4)?,
+                    lease_expires_at: row.get::<_, Option<i64>>(5)?,
+                    progress_text: row.get::<_, Option<String>>(6)?,
+                    progress_pct: row.get::<_, Option<f64>>(7)?,
+                    error: row.get::<_, Option<String>>(8)?,
+                    created_at: row.get(9)?,
+                    updated_at: row.get(10)?,
+                })
+            })?;
+            let mut out = None;
+            for r in rows { out = Some(r?); }
+            out
+        };
+        let Some(job) = best else { return Ok(None) };
+
+        // Only claim if the job's video is not already done.
+        let done = self.get_video_by_id(job.video_id)?
+            .map(|v| !v.hls_m3u8.is_empty())
+            .unwrap_or(false);
+        if done {
+            // Mark it done; don't lease.
+            self.conn.execute("UPDATE conversion_jobs SET status = 'done', updated_at = ?2 WHERE id = ?1", params![job.id, now()])?;
+            return Ok(None);
+        }
+
+        let token = {
+            let bytes: [u8; 16] = rand::thread_rng().gen();
+            hex::encode(bytes)
+        };
+        let lease_expires = now_unix() + lease_seconds as i64;
+        self.conn.execute(
+            "UPDATE conversion_jobs SET status = 'leased', worker_id = ?2, lease_token = ?3, lease_expires_at = ?4, updated_at = ?5 WHERE id = ?1",
+            params![job.id, worker_id, token, lease_expires, now()],
+        )?;
+        Ok(self.get_active_conversion_job(job.video_id))
+    }
+
+    /// Validate a lease: return the job if it exists, is leased, and the lease is not expired.
+    pub fn leased_job_by_token(&self, id: u64, lease_token: &str) -> anyhow::Result<Option<RemoteConversionJob>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, video_id, status, worker_id, lease_token, lease_expires_at, progress_text, progress_pct, error, created_at, updated_at FROM conversion_jobs WHERE id = ?1 AND lease_token = ?2 AND status = 'leased'"
+        )?;
+        let rows = stmt.query_map(params![id, lease_token], |row| {
+            Ok(RemoteConversionJob {
+                id: row.get(0)?,
+                video_id: row.get(1)?,
+                status: row.get(2)?,
+                worker_id: row.get::<_, Option<String>>(3)?,
+                lease_token: row.get::<_, Option<String>>(4)?,
+                lease_expires_at: row.get::<_, Option<i64>>(5)?,
+                progress_text: row.get::<_, Option<String>>(6)?,
+                progress_pct: row.get::<_, Option<f64>>(7)?,
+                error: row.get::<_, Option<String>>(8)?,
+                created_at: row.get(9)?,
+                updated_at: row.get(10)?,
+            })
+        })?;
+        let mut out = None;
+        for r in rows { out = Some(r?); }
+        match out {
+            Some(j) if j.lease_expires_at.map(|e| e > now_unix()).unwrap_or(false) => Ok(Some(j)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Refresh the lease. Returns new lease_expires_at (epoch seconds).
+    pub fn heartbeat_conversion_job(&self, id: u64, lease_token: &str, lease_seconds: u64) -> anyhow::Result<Option<i64>> {
+        if self.leased_job_by_token(id, lease_token)?.is_none() { return Ok(None); }
+        let new_expires = now_unix() + lease_seconds as i64;
+        self.conn.execute(
+            "UPDATE conversion_jobs SET lease_expires_at = ?2, updated_at = ?3 WHERE id = ?1 AND status = 'leased'",
+            params![id, new_expires, now()],
+        )?;
+        Ok(Some(new_expires))
+    }
+
+    /// Update progress fields. Returns the updated job (or None if the lease is invalid).
+    pub fn update_conversion_job_progress(&self, id: u64, lease_token: &str, progress_text: Option<&str>, progress_pct: Option<f64>) -> anyhow::Result<Option<RemoteConversionJob>> {
+        if self.leased_job_by_token(id, lease_token)?.is_none() { return Ok(None); }
+        let job = self.get_job_by_id(id)?;
+        let Some(job) = job else { return Ok(None) };
+        let progress_text = progress_text.map(|s| s.into()).or(job.progress_text);
+        let progress_pct = progress_pct.or(job.progress_pct);
+        self.conn.execute(
+            "UPDATE conversion_jobs SET progress_text = ?2, progress_pct = ?3, updated_at = ?4 WHERE id = ?1",
+            params![id, progress_text, progress_pct, now()],
+        )?;
+        Ok(self.get_job_by_id(id).ok().flatten())
+    }
+
+    pub fn get_job_by_id(&self, id: u64) -> anyhow::Result<Option<RemoteConversionJob>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, video_id, status, worker_id, lease_token, lease_expires_at, progress_text, progress_pct, error, created_at, updated_at FROM conversion_jobs WHERE id = ?1"
+        )?;
+        let rows = stmt.query_map(params![id], |row| {
+            Ok(RemoteConversionJob {
+                id: row.get(0)?,
+                video_id: row.get(1)?,
+                status: row.get(2)?,
+                worker_id: row.get::<_, Option<String>>(3)?,
+                lease_token: row.get::<_, Option<String>>(4)?,
+                lease_expires_at: row.get::<_, Option<i64>>(5)?,
+                progress_text: row.get::<_, Option<String>>(6)?,
+                progress_pct: row.get::<_, Option<f64>>(7)?,
+                error: row.get::<_, Option<String>>(8)?,
+                created_at: row.get(9)?,
+                updated_at: row.get(10)?,
+            })
+        })?;
+        let mut out = None;
+        for r in rows { out = Some(r?); }
+        Ok(out)
+    }
+
+    pub fn get_job_by_video(&self, video_id: u64) -> anyhow::Result<Option<RemoteConversionJob>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, video_id, status, worker_id, lease_token, lease_expires_at, progress_text, progress_pct, error, created_at, updated_at FROM conversion_jobs WHERE video_id = ?1 ORDER BY id DESC LIMIT 1"
+        )?;
+        let rows = stmt.query_map(params![video_id], |row| {
+            Ok(RemoteConversionJob {
+                id: row.get(0)?,
+                video_id: row.get(1)?,
+                status: row.get(2)?,
+                worker_id: row.get::<_, Option<String>>(3)?,
+                lease_token: row.get::<_, Option<String>>(4)?,
+                lease_expires_at: row.get::<_, Option<i64>>(5)?,
+                progress_text: row.get::<_, Option<String>>(6)?,
+                progress_pct: row.get::<_, Option<f64>>(7)?,
+                error: row.get::<_, Option<String>>(8)?,
+                created_at: row.get(9)?,
+                updated_at: row.get(10)?,
+            })
+        })?;
+        let mut out = None;
+        for r in rows { out = Some(r?); }
+        Ok(out)
+    }
+
+    /// Mark the job done. Returns `Ok(true)` if the lease was valid and the row updated.
+    pub fn complete_conversion_job(&self, id: u64, lease_token: &str) -> anyhow::Result<bool> {
+        if self.leased_job_by_token(id, lease_token)?.is_none() { return Ok(false); }
+        self.conn.execute(
+            "UPDATE conversion_jobs SET status = 'done', updated_at = ?2 WHERE id = ?1",
+            params![id, now()],
+        )?;
+        Ok(true)
+    }
+
+    /// Mark the job failed. Returns `Ok(true)` if the lease was valid.
+    pub fn fail_conversion_job(&self, id: u64, lease_token: &str, error: &str) -> anyhow::Result<bool> {
+        if self.leased_job_by_token(id, lease_token)?.is_none() { return Ok(false); }
+        self.conn.execute(
+            "UPDATE conversion_jobs SET status = 'failed', error = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, error, now()],
+        )?;
+        Ok(true)
+    }
+
+    /// Requeue any leased job with an expired lease back to pending. Returns the number requeued.
+    pub fn requeue_expired_jobs(&self) -> anyhow::Result<u64> {
+        let n = self.conn.execute(
+            "UPDATE conversion_jobs SET status = 'pending', worker_id = NULL, lease_token = NULL, lease_expires_at = NULL, updated_at = ?1 WHERE status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?2",
+            params![now(), now_unix()],
+        )?;
+        Ok(n as u64)
+    }
+
+    /// Delete all conversion job rows for a video (used by delete_video). Returns rows deleted.
+    pub fn delete_conversion_jobs_by_video(&self, video_id: u64) -> anyhow::Result<u64> {
+        let n = self.conn.execute("DELETE FROM conversion_jobs WHERE video_id = ?1", params![video_id])?;
+        Ok(n as u64)
+    }
+
+    /// A live job for a video — pending or leased. Used by ingest to decide locally vs remote.
+    pub fn has_live_job(&self, video_id: u64) -> anyhow::Result<bool> {
+        Ok(self.get_active_conversion_job(video_id).is_some())
+    }
+
+    /// List live jobs (pending or leased).
+    pub fn list_conversion_jobs(&self) -> anyhow::Result<Vec<RemoteConversionJob>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, video_id, status, worker_id, lease_token, lease_expires_at, progress_text, progress_pct, error, created_at, updated_at FROM conversion_jobs WHERE status IN ('pending','leased') ORDER BY id ASC"
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(RemoteConversionJob {
+                id: row.get(0)?,
+                video_id: row.get(1)?,
+                status: row.get(2)?,
+                worker_id: row.get::<_, Option<String>>(3)?,
+                lease_token: row.get::<_, Option<String>>(4)?,
+                lease_expires_at: row.get::<_, Option<i64>>(5)?,
+                progress_text: row.get::<_, Option<String>>(6)?,
+                progress_pct: row.get::<_, Option<f64>>(7)?,
+                error: row.get::<_, Option<String>>(8)?,
+                created_at: row.get(9)?,
+                updated_at: row.get(10)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
     }
 
     /// Delete a video row, its playlist items, and anything in the queue
@@ -1645,5 +1941,72 @@ mod tests {
         db.add_playlist_item(playlist_id, v, 1).unwrap();
         db.add_playlist_item(playlist_id, v, 1).unwrap(); // no-op
         assert_eq!(db.playlist_count(playlist_id).unwrap(), 1);
+    }
+
+    #[test]
+    fn conversion_job_round_trip() {
+        let (db, _dir) = make_db();
+        let vid = db.insert_video(&sample_video("X", "fp-x")).unwrap();
+        let job_id = db.create_conversion_job(vid).unwrap().expect("job created");
+        let job = db.get_job_by_id(job_id).unwrap().unwrap();
+        assert_eq!(job.video_id, vid);
+        assert_eq!(job.status, "pending");
+        // claim
+        let claimed = db.claim_conversion_job("worker-1", 600).unwrap().unwrap();
+        assert_eq!(claimed.id, job_id);
+        assert_eq!(claimed.status, "leased");
+        assert!(claimed.lease_token.is_some());
+        // second claim -> no other job (only one)
+        let claimed_again = db.claim_conversion_job("worker-1", 600).unwrap();
+        assert!(claimed_again.is_none(), "already claimed, no other pending job");
+        let lease_token = claimed.lease_token.unwrap();
+        let hb = db.heartbeat_conversion_job(job_id, &lease_token, 600).unwrap().unwrap();
+        assert!(hb > now_unix() as i64);
+        let leased = db.leased_job_by_token(job_id, &lease_token).unwrap().unwrap();
+        assert_eq!(leased.worker_id.as_deref(), Some("worker-1"));
+        // fail
+        let failed = db.fail_conversion_job(job_id, &lease_token, "probe failed").unwrap();
+        assert!(failed);
+        let job = db.get_job_by_id(job_id).unwrap().unwrap();
+        assert_eq!(job.status, "failed");
+        assert!(job.error.is_some());
+        assert!(db.requeue_expired_jobs().unwrap() == 0, "failed job must not requeue");
+    }
+
+    #[test]
+    fn conversion_job_create_is_idempotent() {
+        let (db, _dir) = make_db();
+        let vid = db.insert_video(&sample_video("X", "fp-x")).unwrap();
+        let job_id = db.create_conversion_job(vid).unwrap().unwrap();
+        let again = db.create_conversion_job(vid).unwrap();
+        assert!(again.is_none(), "must not create a second live job");
+        let job = db.get_job_by_id(job_id).unwrap().unwrap();
+        assert_eq!(job.status, "pending");
+    }
+
+    #[test]
+    fn conversion_job_lease_expiry_and_requeue() {
+        let (db, _dir) = make_db();
+        let vid = db.insert_video(&sample_video("X", "fp-x")).unwrap();
+        let job_id = db.create_conversion_job(vid).unwrap().unwrap();
+        let claimed = db.claim_conversion_job("worker-1", 1).unwrap().unwrap();
+        let _token = claimed.lease_token.unwrap();
+        // force the lease to expire
+        db.conn.execute("UPDATE conversion_jobs SET lease_expires_at = ?1 WHERE id = ?2", rusqlite::params![(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 - 60), job_id]).unwrap();
+        let n = db.requeue_expired_jobs().unwrap();
+        assert_eq!(n, 1);
+        let job = db.get_job_by_id(job_id).unwrap().unwrap();
+        assert_eq!(job.status, "pending");
+        assert_eq!(job.lease_token, None);
+    }
+
+    #[test]
+    fn conversion_job_delete_by_video() {
+        let (db, _dir) = make_db();
+        let vid = db.insert_video(&sample_video("X", "fp-x")).unwrap();
+        let job_id = db.create_conversion_job(vid).unwrap().unwrap();
+        let n = db.delete_conversion_jobs_by_video(vid).unwrap();
+        assert_eq!(n, 1);
+        assert!(db.get_job_by_id(job_id).unwrap().is_none());
     }
 }

@@ -15,6 +15,47 @@ use std::path::PathBuf;
 pub const DEFAULT_VERSION_CHECK_URL: &str =
     "https://api.github.com/repos/JugglerMaster/home-video/releases/latest";
 
+/// Remote compute settings (docs/plans/remote-compute.md).
+///
+/// `enabled` gates the feature (default off). `token` is a bearer token the
+/// remote helper uses to authenticate against the NAS; it is shown masked in
+/// the admin UI. `local_fallback_seconds` is how long a NAS waits for a worker
+/// to claim a job before falling back to local conversion. `lease_seconds`
+/// is the lease duration passed to helpers. `max_jobs` is the cap of concurrent
+/// remote jobs the NAS will run (rarely matters with a single helper).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteComputeSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub local_fallback_seconds: u64,
+    #[serde(default = "default_lease_seconds")]
+    pub lease_seconds: u64,
+    #[serde(default = "default_max_jobs")]
+    pub max_jobs: u32,
+}
+
+fn default_lease_seconds() -> u64 {
+    600
+}
+fn default_max_jobs() -> u32 {
+    1
+}
+
+impl Default for RemoteComputeSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            token: String::new(),
+            local_fallback_seconds: 60,
+            lease_seconds: default_lease_seconds(),
+            max_jobs: default_max_jobs(),
+        }
+    }
+}
+
 /// UPnP/Sonos casting settings (docs/plans/upnp-sonos-casting.md).
 ///
 /// `enabled` gates the whole feature (default off). `discovery_interval_s`
@@ -44,9 +85,28 @@ fn default_upnp_discovery_interval() -> u64 {
     30
 }
 
-/// Build a config from setup-wizard inputs. `port` and `version_check_url`
-/// default to sane values; the wizard supplies the rest. Conversion settings
-/// take their defaults.
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            port: 8080,
+            watch_dirs: Vec::new(),
+            youtube_download_dir: String::new(),
+            data_dir: String::new(),
+            scan_interval_s: 5,
+            anonymous_view: false,
+            admin_password_hash: String::new(),
+            version_check_url: String::new(),
+            convert_quality: default_convert_quality(),
+            default_convert_format: default_convert_format(),
+            convert_all: default_convert_all(),
+            convert_threads: None,
+            upnp: UpnpSettings::default(),
+            remote_compute: RemoteComputeSettings::default(),
+        }
+    }
+}
+
+/// Build a config from setup-wizard inputs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub port: u16,
@@ -70,6 +130,9 @@ pub struct Config {
     // UPnP/Sonos casting (docs/plans/upnp-sonos-casting.md).
     #[serde(default)]
     pub upnp: UpnpSettings,
+    // Remote compute (docs/plans/remote-compute.md).
+    #[serde(default)]
+    pub remote_compute: RemoteComputeSettings,
 }
 
 fn default_convert_quality() -> String {
@@ -112,6 +175,7 @@ pub fn from_setup(
             discovery_interval_s: default_upnp_discovery_interval(),
             server_ip: String::new(),
         },
+        remote_compute: RemoteComputeSettings::default(),
     }
 }
 
@@ -156,6 +220,15 @@ pub fn validate(config: &Config) -> anyhow::Result<()> {
     if config.upnp.discovery_interval_s == 0 {
         return Err(anyhow::anyhow!("upnp.discovery_interval_s must be > 0"));
     }
+    if config.remote_compute.lease_seconds == 0 {
+        return Err(anyhow::anyhow!("remote_compute.lease_seconds must be > 0"));
+    }
+    if config.remote_compute.max_jobs == 0 {
+        return Err(anyhow::anyhow!("remote_compute.max_jobs must be > 0"));
+    }
+    if config.remote_compute.enabled && config.remote_compute.token.trim().is_empty() {
+        return Err(anyhow::anyhow!("remote_compute.token must not be empty when enabled"));
+    }
     Ok(())
 }
 
@@ -183,6 +256,7 @@ mod tests {
                 discovery_interval_s: 30,
                 server_ip: String::new(),
             },
+            remote_compute: RemoteComputeSettings::default(),
         }
     }
 

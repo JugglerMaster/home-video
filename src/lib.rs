@@ -9,5 +9,6 @@ pub mod hls;
 pub mod import;
 pub mod ingest;
 pub mod queue;
+pub mod remote_jobs;
 pub mod server;
 pub mod upnp;

@@ -25,3 +25,21 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
+
+# ───────────────────────────────────────────────────────────────────────────
+# Optional opportunistic remote-compute worker (remote box).
+#
+# On the remote helper host, run the same image (or a plain Debian box with
+# ffmpeg) with a different entrypoint — the NAS is only contacted over HTTP:
+#
+#   docker run --rm -it \
+#     --network host \
+#     --entrypoint ./home-video-helper \
+#     home-video \
+#     --nas-url http://192.168.1.33:8080 \
+#     --token <same-shared-secret> \
+#     --worker-id gpu-rig \
+#     --work-dir /tmp/home-video-helper \
+#     --poll-interval 5
+#
+# Only files in /data on the remote box (work dir) are written locally.
