@@ -610,21 +610,20 @@ pub async fn ingest(
         }
     };
 
-    if remote_enabled && job_id.is_none() {
-        let need_job = {
+    if remote_enabled {
+        // Ensure a conversion job exists for this video (idempotent — an
+        // active job is reused, never recreated).
+        let conversion_job_id = {
             let db_guard = state.db.lock().unwrap();
             match &*db_guard {
-                Some(db) => {
-                    if db.get_active_conversion_job(video_id).is_some() {
-                        false
-                    } else {
-                        db.create_conversion_job(video_id).ok().flatten().is_some()
-                    }
-                }
-                None => false,
+                Some(db) => db
+                    .get_active_conversion_job(video_id)
+                    .map(|j| j.id)
+                    .or_else(|| db.create_conversion_job(video_id).ok().flatten()),
+                None => None,
             }
         };
-        if need_job {
+        if conversion_job_id.is_some() {
             let fallback = std::time::Duration::from_secs(remote_cfg.local_fallback_seconds);
             let start = std::time::Instant::now();
             let mut claimed = false;
@@ -897,21 +896,20 @@ pub async fn retry_conversion(
             None => (Default::default(), false),
         }
     };
-    if remote_enabled && job_id.is_none() {
-        let need_job = {
+    if remote_enabled {
+        // Ensure a conversion job exists for this video (idempotent — an
+        // active job is reused, never recreated).
+        let conversion_job_id = {
             let db_guard = state.db.lock().unwrap();
             match &*db_guard {
-                Some(db) => {
-                    if db.get_active_conversion_job(video_id).is_some() {
-                        false
-                    } else {
-                        db.create_conversion_job(video_id).ok().flatten().is_some()
-                    }
-                }
-                None => false,
+                Some(db) => db
+                    .get_active_conversion_job(video_id)
+                    .map(|j| j.id)
+                    .or_else(|| db.create_conversion_job(video_id).ok().flatten()),
+                None => None,
             }
         };
-        if need_job {
+        if conversion_job_id.is_some() {
             let fallback = std::time::Duration::from_secs(remote_cfg.local_fallback_seconds);
             let start = std::time::Instant::now();
             let mut claimed = false;

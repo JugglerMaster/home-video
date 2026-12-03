@@ -473,6 +473,7 @@ function renderConversionQueue(inFlight, notifications) {
             error: j.error,
             source_exists: j.source_exists,
             source_path: j.source_path,
+            remote: j.remote === true,
         });
     });
     (notifications || []).forEach(function (r) {
@@ -490,6 +491,7 @@ function renderConversionQueue(inFlight, notifications) {
             source_path: r.source_path,
             playable: r.playable,
             dismissed: r.dismissed,
+            remote: r.remote === true,
         });
     });
 
@@ -553,6 +555,7 @@ function renderConversionQueue(inFlight, notifications) {
         return "<li class='cq-item' data-job-id='" + (item.video_id || item.job_id || "") + "'>" +
             "<span class='cq-title'>" + esc(item.title || "(untitled)") + "</span>" +
             "<span class='cq-status cq-" + phaseColor + "'>" + esc(phase) + "</span>" +
+            (item.remote ? "<span class='cq-remote-badge' title='File queued for remote compute'>remote</span>" : "") +
             bar +
             (raw ? "<div class='cq-progress'>" + raw + "</div>" : "") +
             (isFailed && item.error ? "<div class='cq-error'>" + esc(item.error) + "</div>" : "") +
@@ -1569,6 +1572,17 @@ function loadSettings() {
 }
 
 // Generate a strong random token for the remote-compute bearer field.
+function fallbackCopy(text) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); } catch (_) {}
+    document.body.removeChild(ta);
+}
+
 function generateRemoteToken() {
     const bytes = new Uint8Array(24);
     crypto.getRandomValues(bytes);
@@ -1971,6 +1985,23 @@ function init() {
             if (!field.value.trim()) field.value = generateRemoteToken();
         }
     });
+    // Install command: build it from the current page origin so it works
+    // for whatever host/port this website is served from.
+    const installOrigin = window.location.origin;
+    const installCmd = "curl -fsSL https://raw.githubusercontent.com/JugglerMaster/home-video/main/scripts/install-helper.sh | bash -s -- --nas-url " + installOrigin;
+    const installCode = document.getElementById("remote-install-command");
+    if (installCode) installCode.textContent = installCmd;
+    const installCopy = document.getElementById("remote-install-copy");
+    if (installCopy) {
+        installCopy.addEventListener("click", function () {
+            const done = function () { installCopy.textContent = "Copied"; setTimeout(function () { installCopy.textContent = "Copy"; }, 1500); };
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(installCmd).then(done).catch(function () { fallbackCopy(installCmd); done(); });
+            } else {
+                fallbackCopy(installCmd); done();
+            }
+        });
+    }
     // Password-style reveal toggle: auto-generate is stored in a masked field.
     const revealBtn = document.getElementById("remote-token-reveal");
     const tokenField = document.getElementById("remote-token");

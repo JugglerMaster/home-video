@@ -1094,6 +1094,12 @@ async fn retry_conversion_post(
 
         let mut queue = state_bg.queue.lock().unwrap();
         match outcome {
+            Ok(Some(outcome)) if outcome.deferred => {
+                // Remote compute claimed the job — leave the job in Converting
+                // state; it completes via the /complete handler. Do NOT delete
+                // the source, mark Done or Failed, or finish the job.
+                eprintln!("retry-conversion: video {id} deferred to remote worker");
+            }
             Ok(Some(outcome)) if outcome.playable => {
                 // Successfully converted - drop the source file and mark done.
                 let src_path = state_bg.db.lock().unwrap().as_ref()
@@ -1362,6 +1368,16 @@ async fn list_import_jobs(
         let source_exists = path.exists();
         let playable = !v.hls_m3u8.is_empty();
 
+        // A video with an active conversion job (remote compute pending or
+        // leased) is in-flight — never render a stale "failed" row for it.
+        let remote_job = {
+            let db_guard = state.db.lock().unwrap();
+            match &*db_guard {
+                Some(db) => db.get_active_conversion_job(v.id).is_some(),
+                None => false,
+            }
+        };
+
         // Match a live job by source path (more reliable than fingerprint).
         let job = live_jobs.iter().find(|j| {
             j.source_path.as_ref().map(|p| p.as_path() == path.as_path()).unwrap_or(false)
@@ -1370,6 +1386,8 @@ async fn list_import_jobs(
         let (status, pct, progress_text, error) = if let Some(j) = job {
             live_matched.insert(j.id);
             (j.status.label().to_string(), j.progress_pct, j.progress_text.clone(), j.error.clone())
+        } else if remote_job {
+            ("converting".to_string(), None, None, None)
         } else if !playable && source_exists {
             ("failed".to_string(), None, None, Some("conversion failed".to_string()))
         } else {
@@ -1385,6 +1403,7 @@ async fn list_import_jobs(
             "source_path": v.path,
             "source_exists": source_exists,
             "playable": playable,
+            "remote": video_remote(&state, Some(v.id)),
             "status": status,
             "progress_text": progress_text,
             "progress_pct": pct,
@@ -1414,6 +1433,7 @@ async fn list_import_jobs(
             "source_path": j.source_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             "source_exists": source_exists,
             "playable": false,
+            "remote": video_remote(&state, j.video_id),
             "status": status,
             "progress_text": j.progress_text,
             "progress_pct": pct,
@@ -2787,9 +2807,32 @@ fn ensure_notification_rows(state: &AppState) {
     let videos = db
         .get_videos_sorted("created", "desc")
         .unwrap_or_default();
+
+    // Videos with a live in-memory job (Downloading/Converting — incl.
+    // deferred remote jobs) or an active convert job: the queue page surfaces
+    // them there, so skip them here — never render a done/failed row for a
+    // video that is actually in-flight.
+    let live_job_video_ids: std::collections::HashSet<u64> = state
+        .queue
+        .lock()
+        .unwrap()
+        .list()
+        .iter()
+        .filter(|j| matches!(j.status, queue::JobStatus::Downloading | queue::JobStatus::Converting))
+        .filter_map(|j| j.video_id)
+        .collect();
+
     for v in videos.iter() {
         let path = std::path::PathBuf::from(&v.path);
         if !path.starts_with(youtube_dir) {
+            continue;
+        }
+        if live_job_video_ids.contains(&v.id) {
+            continue;
+        }
+        // A pending/leased conversion job (remote compute) is also in-flight —
+        // the queue shows it there.
+        if db.get_active_conversion_job(v.id).is_some() {
             continue;
         }
         let playable = !v.hls_m3u8.is_empty();
@@ -2824,6 +2867,15 @@ fn ensure_notification_rows(state: &AppState) {
             source_exists,
             playable,
         );
+    }
+}
+
+fn video_remote(state: &AppState, video_id: Option<u64>) -> bool {
+    let Some(vid) = video_id else { return false };
+    let db_guard = state.db.lock().unwrap();
+    match &*db_guard {
+        Some(db) => db.get_active_conversion_job(vid).is_some(),
+        None => false,
     }
 }
 
@@ -2871,6 +2923,7 @@ async fn list_notifications(State(state): State<AppState>, _req: Request<Body>) 
                             "source_exists": r.source_exists,
                             "playable": r.playable,
                             "source_path": r.source_path,
+                            "remote": video_remote(&state, r.video_id),
                             "created_at": r.created_at,
                             "updated_at": r.updated_at,
                         })
@@ -2904,6 +2957,7 @@ async fn list_notifications(State(state): State<AppState>, _req: Request<Body>) 
                 "progress_text": j.progress_text,
                 "progress_pct": j.progress_pct,
                 "error": j.error,
+                "remote": video_remote(&state, video_id),
                 "created_at": j.created_at,
                 "updated_at": j.updated_at,
             })

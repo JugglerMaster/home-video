@@ -839,3 +839,35 @@ footer {
 }
 .tiny-btn:hover { border-color: var(--accent); }
 .collections-empty { color: var(--muted); font-size: 0.8rem; }
+.cq-remote-badge {
+    display: inline-block;
+    font-size: 0.7rem;
+    padding: 0.2rem 0.6rem;
+    border-radius: 999px;
+    background: #e8dfa0;
+    color: #6b5c12;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    align-self: flex-start;
+    margin-left: 0.25rem;
+}
+.install-command-card {
+    padding: 0.6rem 0.8rem 0.7rem;
+    margin: 0.6rem 0.75rem;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: rgba(255,255,255,0.03);
+}
+.install-command {
+    margin: 0.5rem 0 0.6rem;
+    padding: 0.5rem 0.6rem;
+    background: #111;
+    color: #e8f3ff;
+    border-radius: 6px;
+    font-family: monospace;
+    font-size: 0.75rem;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    word-break: break-all;
+}
+.install-command-card button.token-reveal { float: left; }
