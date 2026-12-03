@@ -980,20 +980,25 @@ async fn retry_conversion_post(
     if !is_authenticated(&state, &req) {
         return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
     }
-    let db_guard = state.db.lock().unwrap();
-    let title = match &*db_guard {
-        Some(db) => match db.get_video_by_id(id) {
-            Ok(Some(v)) => v.title.clone(),
-            Ok(None) => {
-                return json_response(StatusCode::NOT_FOUND, json!({"error": "video not found"}))
+    let (title, source_path_for_job) = {
+        let db_guard = state.db.lock().unwrap();
+        match &*db_guard {
+            Some(db) => match db.get_video_by_id(id) {
+                Ok(Some(v)) => (
+                    v.title.clone(),
+                    Some(std::path::PathBuf::from(&v.path)),
+                ),
+                Ok(None) => {
+                    return json_response(StatusCode::NOT_FOUND, json!({"error": "video not found"}))
+                }
+                Err(e) => return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": e.to_string()}),
+                ),
+            },
+            None => {
+                return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}))
             }
-            Err(e) => return json_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({"error": e.to_string()}),
-            ),
-        },
-        None => {
-            return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}))
         }
     };
 
@@ -1054,7 +1059,17 @@ async fn retry_conversion_post(
             created_at: now.clone(),
             updated_at: now.clone(),
         };
-        queue.add(job)
+        let job_id = queue.add(job);
+
+        // Set the source path so the queue page can match this job to the
+        // DB-derived entry for this video (matching by source path).
+        if let Some(src) = source_path_for_job {
+            let mut queue = state.queue.lock().unwrap();
+            let _ = queue.update(job_id, |j| {
+                j.source_path = Some(src);
+            });
+        }
+        job_id
     };
 
     let state_bg = state.clone();
@@ -1379,9 +1394,12 @@ async fn list_import_jobs(
         };
 
         // Match a live job by source path (more reliable than fingerprint).
+        // If the path didn't match (e.g. missing source_path), fall back to
+        // matching by video_id so each video is listed once.
         let job = live_jobs.iter().find(|j| {
             j.source_path.as_ref().map(|p| p.as_path() == path.as_path()).unwrap_or(false)
-        });
+        })
+        .or_else(|| live_jobs.iter().find(|j| j.video_id == Some(v.id)));
 
         let (status, pct, progress_text, error) = if let Some(j) = job {
             live_matched.insert(j.id);
