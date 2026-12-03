@@ -302,10 +302,15 @@
                         <label for="remote-enabled">Enable remote compute</label>
                         <input id="remote-enabled" type="checkbox" aria-label="Enable remote compute">
                     </div>
+                    <p class="token-hint muted small">
+                        Hint: the heavy conversion runs on a local server over the LAN, not on the NAS. Install the compute on that server with the same image as the NAS — a plain box with ffmpeg also works — and run <code>home-video-helper --nas-url http://&lt;nas-host&gt;:8080 --token &lt;this-token&gt; --worker-id &lt;name&gt;</code> (see README). The helper is HTTP-only, never mounts anything on the NAS, and can share the same compute unit as yoto-audio-manager — it's opportunistic and touches nothing else.
+                    </p>
                     <div class="settings-row">
                         <label>Token
-                            <input id="remote-token" type="password" placeholder="leave blank to keep existing" aria-label="Remote compute bearer token">
-                            <span class="muted small" id="remote-token-hint"></span>
+                            <span class="token-wrap">
+                                <input id="remote-token" type="password" placeholder="auto-generates on enable" aria-label="Remote compute bearer token" autocomplete="off">
+                                <button id="remote-token-reveal" type="button" class="token-reveal" aria-pressed="false" aria-label="Reveal token" title="Reveal token">&#x1F441;</button>
+                            </span>
                         </label>
                     </div>
                     <div class="settings-row">

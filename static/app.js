@@ -1559,12 +1559,18 @@ function loadSettings() {
         const rc = s.remote_compute || { enabled: false };
         document.getElementById("remote-enabled").checked = !!rc.enabled;
         document.getElementById("remote-token").value = "";
-        document.getElementById("remote-token-hint").textContent = rc.token || "no token set";
         document.getElementById("remote-fallback").value = rc.local_fallback_seconds != null ? rc.local_fallback_seconds : "";
         document.getElementById("remote-lease").value = rc.lease_seconds != null ? rc.lease_seconds : "";
         document.getElementById("remote-max-jobs").value = rc.max_jobs != null ? rc.max_jobs : "";
         refreshRemoteJobs();
     });
+}
+
+// Generate a strong random token for the remote-compute bearer field.
+function generateRemoteToken() {
+    const bytes = new Uint8Array(24);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, function (b) { return b.toString(16).padStart(2, "0"); }).join("");
 }
 
 function currentSettingsFormValues() {
@@ -1954,6 +1960,26 @@ function init() {
         if (!url) return;
         queueImport(url, null, document.getElementById("import-btn"), document.getElementById("import-error"));
     });
+    // Remote compute: auto-generate a token the moment the user turns it on.
+    const remoteEnabledToggle = document.getElementById("remote-enabled");
+    remoteEnabledToggle.addEventListener("change", () => {
+        if (remoteEnabledToggle.checked) {
+            const field = document.getElementById("remote-token");
+            if (!field.value.trim()) field.value = generateRemoteToken();
+        }
+    });
+    // Password-style reveal toggle: auto-generate is stored in a masked field.
+    const revealBtn = document.getElementById("remote-token-reveal");
+    const tokenField = document.getElementById("remote-token");
+    revealBtn.addEventListener("click", () => {
+        const reveal = tokenField.type === "password";
+        tokenField.type = reveal ? "text" : "password";
+        revealBtn.setAttribute("aria-pressed", String(reveal));
+        revealBtn.title = reveal ? "Hide token" : "Reveal token";
+        revealBtn.textContent = reveal ? "\u{1F648}" : "\u{1F441}";
+        tokenField.focus();
+    });
+
     document.getElementById("save-settings").addEventListener("click", () => {
         const payload = currentSettingsFormValues();
         if (!payload.data_dir || !payload.scan_interval_s || payload.watch_dirs.length === 0) {

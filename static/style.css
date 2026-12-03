@@ -583,6 +583,22 @@ h3 { margin-top: 1.5rem; }
 .small { font-size: 0.8rem; }
 code { background: #14141a; border: 1px solid var(--border); border-radius: 3px; padding: 0.1rem 0.3rem; font-size: 0.8rem; }
 .muted.small { color: var(--muted); }
+.token-wrap { display: flex; align-items: center; gap: 0.4rem; width: 100%; }
+.token-wrap input[type="password"], .token-wrap input[type="text"] { flex: 1; min-width: 0; }
+.token-reveal {
+    background: #14141a;
+    border: 1px solid var(--border);
+    color: var(--fg);
+    border-radius: 4px;
+    padding: 0.35rem 0.55rem;
+    font-size: 1rem;
+    cursor: pointer;
+    line-height: 1;
+    flex-shrink: 0;
+}
+.token-reveal:hover { border-color: var(--accent); }
+.token-reveal[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(79, 157, 255, 0.18); }
+.token-hint { padding: 0 0.75rem; margin: 0 0 0.6rem; line-height: 1.5; }
 
 /* Admin login */
 #admin-login { margin-top: 1rem; }
