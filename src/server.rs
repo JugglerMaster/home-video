@@ -2802,16 +2802,12 @@ fn ensure_notification_rows(state: &AppState) {
     };
     let Some(cfg) = cfg_opt else { return };
     let youtube_dir = std::path::Path::new(&cfg.youtube_download_dir);
-    let db_guard = state.db.lock().unwrap();
-    let Some(db) = db_guard.as_ref() else { return };
-    let videos = db
-        .get_videos_sorted("created", "desc")
-        .unwrap_or_default();
 
-    // Videos with a live in-memory job (Downloading/Converting — incl.
-    // deferred remote jobs) or an active convert job: the queue page surfaces
-    // them there, so skip them here — never render a done/failed row for a
-    // video that is actually in-flight.
+    // Compute the in-memory live job ids FIRST (queue lock is taken and
+    // released here, before the DB is locked). Never hold the DB lock while
+    // acquiring another lock — with bursts of concurrent page loads (e.g.
+    // admin login), that is the classic sync-mutex deadlock under a
+    // multi-threaded runtime, and it freezes the HTTP accept loop.
     let live_job_video_ids: std::collections::HashSet<u64> = state
         .queue
         .lock()
@@ -2821,6 +2817,12 @@ fn ensure_notification_rows(state: &AppState) {
         .filter(|j| matches!(j.status, queue::JobStatus::Downloading | queue::JobStatus::Converting))
         .filter_map(|j| j.video_id)
         .collect();
+
+    let db_guard = state.db.lock().unwrap();
+    let Some(db) = db_guard.as_ref() else { return };
+    let videos = db
+        .get_videos_sorted("created", "desc")
+        .unwrap_or_default();
 
     for v in videos.iter() {
         let path = std::path::PathBuf::from(&v.path);
@@ -2912,6 +2914,11 @@ async fn list_notifications(State(state): State<AppState>, _req: Request<Body>) 
                         !done_dismissal
                     })
                     .map(|r| {
+                        // Compute the remote flag from the already-held db —
+                        // re-locking state.db here deadlocks the runtime.
+                        let remote = r.video_id
+                            .map(|vid| db.get_active_conversion_job(vid).is_some())
+                            .unwrap_or(false);
                         json!({
                             "id": r.id,
                             "kind": r.kind,
@@ -2923,7 +2930,7 @@ async fn list_notifications(State(state): State<AppState>, _req: Request<Body>) 
                             "source_exists": r.source_exists,
                             "playable": r.playable,
                             "source_path": r.source_path,
-                            "remote": video_remote(&state, r.video_id),
+                            "remote": remote,
                             "created_at": r.created_at,
                             "updated_at": r.updated_at,
                         })
