@@ -36,9 +36,40 @@ SUDO=""
 
 HELPER_DIR="/opt/home-video-helper"
 BIN_DIR="$HELPER_DIR/bin"
-SOURCE_DIR="$HELPER_DIR/src"
 ENV_FILE="/etc/home-video-helper.env"
 SERVICE_FILE="/etc/systemd/system/home-video-helper.service"
+
+ARCH="$(uname -m)"
+case "$ARCH" in
+    x86_64)  RELEASE_ARCH="x86_64" ;;
+    *)       echo "error: unsupported architecture $ARCH (no prebuilt binary published for this platform)" >&2
+            exit 1 ;;
+esac
+
+# ── ffmpeg — required at runtime (HLS / thumbnail pipeline) ─────────────────
+if ! command -v ffmpeg  >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+    echo "==> Installing ffmpeg"
+    $SUDO apt-get update
+    $SUDO apt-get install -y ffmpeg
+fi
+
+# ── ensure the helper binary (prebuilt, downloaded from GitHub Releases) ─────
+BIN_NAME="home-video-helper-$RELEASE_ARCH"
+echo "==> Ensuring the helper binary ($BIN_DIR/home-video-helper)"
+if [ ! -x "$BIN_DIR/home-video-helper" ]; then
+    RELEASE_BASE="https://github.com/JugglerMaster/home-video/releases/latest/download"
+    echo "==> Downloading $BIN_NAME + checksum from the latest release"
+    TMP_DIR="$(mktemp -d)"
+    $SUDO bash -c "cd '$TMP_DIR' && curl -fsSL '$RELEASE_BASE/$BIN_NAME' -o '$BIN_NAME' && curl -fsSL '$RELEASE_BASE/$BIN_NAME.sha256' -o '$BIN_NAME.sha256'"
+    $SUDO bash -c "cd '$TMP_DIR' && sha256sum -c '$BIN_NAME.sha256'"
+    $SUDO mkdir -p "$BIN_DIR"
+    $SUDO cp "$TMP_DIR/$BIN_NAME" "$BIN_DIR/home-video-helper"
+    $SUDO chmod +x "$BIN_DIR/home-video-helper"
+    $SUDO rm -rf "$TMP_DIR"
+    echo "==> Installed the prebuilt helper binary"
+else
+    echo "==> Helper binary already present — not re-downloading"
+fi
 
 # ── token: persistent per-box ──────────────────────────────────────────────
 TOKEN=""
@@ -49,6 +80,17 @@ if [ -z "$TOKEN" ]; then
     TOKEN="$(openssl rand -hex 24)"
     echo "==> Generated token (stored in $ENV_FILE)"
 fi
+
+# ── write env file ─────────────────────────────────────────────────────────
+echo "==> Writing $ENV_FILE"
+$SUDO tee "$ENV_FILE" >/dev/null <<EOF
+HOME_VIDEO_HELPER_TOKEN=$TOKEN
+HOME_VIDEO_HELPER_NAS_URL=$NAS_URL
+HOME_VIDEO_HELPER_WORKER_ID=$WORKER_ID
+EOF
+$SUDO chown root:root "$ENV_FILE"
+$SUDO chmod 600 "$ENV_FILE"
+TOKEN_MASKED="…${TOKEN: -6}"
 
 # ── authenticate to the NAS website + push remote_compute settings ─────────
 # Single python process: cookiejar handles session cookies, password
@@ -127,57 +169,6 @@ except Exception as e:
 
 print("==> Remote compute enabled on the NAS website — token pushed")
 PY
-
-echo "==> Token written to $ENV_FILE (this box)"
-TOKEN_MASKED="…${TOKEN: -6}"
-
-# ── ensure the helper binary ─────────────────────────────────────────────────
-echo "==> Ensuring the helper binary ($BIN_DIR/home-video-helper)"
-if [ ! -x "$BIN_DIR/home-video-helper" ]; then
-    if [ ! -d "$SOURCE_DIR" ]; then
-        echo "==> Cloning home-video into $SOURCE_DIR"
-        $SUDO git clone --depth 1 https://github.com/JugglerMaster/home-video "$SOURCE_DIR"
-    else
-        $SUDO git -C "$SOURCE_DIR" fetch origin
-        $SUDO git -C "$SOURCE_DIR" merge --ff-only origin/main
-    fi
-
-    # ffmpeg + ffprobe required
-    missing=false
-    command -v ffmpeg >/dev/null 2>&1 || missing=true
-    command -v ffprobe >/dev/null 2>&1 || missing=true
-    if [ "$missing" = "true" ]; then
-        echo "==> Installing ffmpeg"
-        $SUDO apt-get update
-        $SUDO apt-get install -y ffmpeg
-    fi
-
-    if ! command -v cargo >/dev/null 2>&1; then
-        echo "==> Installing cargo via apt-get"
-        $SUDO apt-get update
-        $SUDO apt-get install -y cargo
-    fi
-
-    echo "==> Building home-video-helper"
-    $SUDO bash -c "cd '$SOURCE_DIR' && cargo build --release --bin home-video-helper"
-
-    $SUDO mkdir -p "$BIN_DIR"
-    $SUDO cp "$SOURCE_DIR/target/release/home-video-helper" "$BIN_DIR/home-video-helper"
-    $SUDO chmod +x "$BIN_DIR/home-video-helper"
-    echo "==> Built and installed the helper binary"
-else
-    echo "==> Helper binary already present — not rebuilding"
-fi
-
-# ── environment file ────────────────────────────────────────────────────────
-echo "==> Writing $ENV_FILE"
-$SUDO tee "$ENV_FILE" >/dev/null <<EOF
-HOME_VIDEO_HELPER_TOKEN=$TOKEN
-HOME_VIDEO_HELPER_NAS_URL=$NAS_URL
-HOME_VIDEO_HELPER_WORKER_ID=$WORKER_ID
-EOF
-$SUDO chown root:root "$ENV_FILE"
-$SUDO chmod 600 "$ENV_FILE"
 
 # ── systemd unit ────────────────────────────────────────────────────────────
 echo "==> Writing $SERVICE_FILE"
