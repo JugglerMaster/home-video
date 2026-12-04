@@ -1064,7 +1064,6 @@ async fn retry_conversion_post(
         // Set the source path so the queue page can match this job to the
         // DB-derived entry for this video (matching by source path).
         if let Some(src) = source_path_for_job {
-            let mut queue = state.queue.lock().unwrap();
             let _ = queue.update(job_id, |j| {
                 j.source_path = Some(src);
             });
