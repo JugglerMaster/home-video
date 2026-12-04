@@ -447,6 +447,32 @@ pub fn hls(
     // (e.g. a codec the box can't encode) instead of a generic "hls failed".
     let tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let tail_reader = tail.clone();
+    let stop_poll = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_for_poll = stop_poll.clone();
+    // Copy-stream (-c copy, the common h264/hevc path) emits almost no stderr
+    // lines, so progress is mostly implicit. Poll the segment dir for .ts
+    // files to give an honest percent that reflects actual output.
+    let out_dir_for_poll = out_dir.to_path_buf();
+    let duration_for_poll = duration;
+    let poll_sink = on_progress.clone();
+    let poll_reader = std::thread::spawn(move || {
+        while !stop_for_poll.load(std::sync::atomic::Ordering::Relaxed) {
+            let files = std::fs::read_dir(&out_dir_for_poll)
+                .map(|rd| rd.filter_map(|r| r.ok()).filter(|e| {
+                    e.file_name().to_string_lossy().ends_with(".ts")
+                }).count())
+                .unwrap_or(0);
+            if duration_for_poll > 0.0 && files > 0 {
+                let pct = (files as f64 * 6.0 / duration_for_poll * 100.0).min(99.0);
+                if let Some(sink) = poll_sink.as_ref() {
+                    let mut guard = sink.lock().unwrap();
+                    guard.pct = Some(pct);
+                    guard.text = format!("{files} segments written");
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+        }
+    });
     let reader = std::thread::spawn(move || {
         use std::io::{BufRead, BufReader};
         let reader = BufReader::new(stderr);
@@ -459,7 +485,13 @@ pub fn hls(
                 let pct = parse_hls_pct(&line, duration);
                 let text = line.trim().to_string();
                 let mut guard = sink.lock().unwrap();
-                *guard = ProgressSnapshot { text, pct };
+                guard.text = text;
+                // Only overwrite pct if this line parsed a real percentage;
+                // otherwise keep the segment-poll's estimate (copy-stream
+                // emits no progress lines, but the poll thread tracks segments).
+                if pct.is_some() {
+                    guard.pct = pct;
+                }
             }
             let mut tail = tail_reader.lock().unwrap();
             tail.push(line.trim().to_string());
@@ -475,6 +507,8 @@ pub fn hls(
     if let Some(j) = job_id {
         cancel::drop(j);
     }
+    stop_poll.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = poll_reader.join();
     let _ = reader.join();
     if !reader_status.success() {
         let tail_vec = tail.lock().unwrap().clone();

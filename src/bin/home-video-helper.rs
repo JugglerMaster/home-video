@@ -266,6 +266,9 @@ async fn run_conversion(client: &reqwest::Client, cli: &Cli, job: &ClaimResponse
     let token = cli.token.clone();
     let job_id = job.id;
     let lease_token = job.lease_token.clone();
+    let server_url_final = server_url.clone();
+    let token_final = token.clone();
+    let lease_token_final = lease_token.clone();
     let progress_task = tokio::spawn(async move {
         let client = reqwest::Client::new();
         loop {
@@ -309,6 +312,19 @@ async fn run_conversion(client: &reqwest::Client, cli: &Cli, job: &ClaimResponse
         move || hls(&src, &hls_dir, &codec2, &settings, duration, Some(sink), None)
     });
     let hls_result = hls_future.await;
+    // Give the segment-poll/hls progress sink a moment to settle, send one
+    // final progress post with the latest snapshot, then abort the loop.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (text, pct) = {
+        let lock = progress.lock().unwrap();
+        (lock.text.clone(), lock.pct)
+    };
+    let _ = client
+        .post(format!("{server_url_final}/api/remote/jobs/{job_id}/progress"))
+        .bearer_auth(&token_final)
+        .json(&serde_json::json!({"lease_token": lease_token_final, "progress_text": text, "progress_pct": pct}))
+        .send()
+        .await;
     progress_task.abort();
     let hls_result = hls_result?;
     hls_result?;
