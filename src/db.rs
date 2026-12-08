@@ -35,10 +35,12 @@ pub struct Tag {
 }
 
 /// A folder — a named group videos can be filed into (at most one per video).
+/// Folders nest: `parent_id` is the containing folder, NULL for top level.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Folder {
     pub id: u64,
     pub name: String,
+    pub parent_id: Option<u64>,
     pub created_at: String,
     pub count: u64,
 }
@@ -185,6 +187,7 @@ impl Db {
             ); CREATE TABLE IF NOT EXISTS folders (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
                 name       TEXT NOT NULL,
+                parent_id  INTEGER,
                 created_at TEXT NOT NULL
             ); CREATE TABLE IF NOT EXISTS queue (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -225,8 +228,10 @@ impl Db {
         self.add_column_if_missing("videos", "favorite", "INTEGER NOT NULL DEFAULT 0")?;
         self.add_column_if_missing("videos", "audio_path", "TEXT")?;
         // Folders: videos.folder_id (NULL = unfiled). A video belongs to at
-        // most one folder; the folder row itself lives in `folders`.
+        // most one folder; the folder row itself lives in `folders`. Folders
+        // nest via folders.parent_id (NULL = top level).
         self.add_column_if_missing("videos", "folder_id", "INTEGER")?;
+        self.add_column_if_missing("folders", "parent_id", "INTEGER")?;
         // Legacy: the old collections feature was replaced by folders.
         self.conn.execute("DROP TABLE IF EXISTS collection_items", [])?;
         self.conn.execute("DROP TABLE IF EXISTS collections", [])?;
@@ -1405,28 +1410,31 @@ impl Db {
         Ok(())
     }
 
-    // ---- Folders (flat library organization; a video is in at most one) ----
+    // ---- Folders (nested library organization; a video is in at most one) ----
 
-    /// Create a folder. Returns the new row id.
-    pub fn create_folder(&self, name: &str) -> anyhow::Result<u64> {
+    /// Create a folder, optionally inside a parent folder (NULL = top level).
+    /// The caller must verify `parent_id` exists. Returns the new row id.
+    pub fn create_folder(&self, name: &str, parent_id: Option<u64>) -> anyhow::Result<u64> {
         let mut stmt = self.conn.prepare(
-            "INSERT INTO folders (name, created_at) VALUES (?1, ?2)",
+            "INSERT INTO folders (name, parent_id, created_at) VALUES (?1, ?2, ?3)",
         )?;
-        stmt.execute(params![name, now()])?;
+        stmt.execute(params![name, parent_id, now()])?;
         Ok(self.conn.last_insert_rowid() as u64)
     }
 
-    /// List all folders (id, name, created_at, video count), oldest first.
+    /// List all folders (id, name, parent_id, created_at, video count),
+    /// oldest first. The client assembles the tree from `parent_id`.
     pub fn list_folders(&self) -> anyhow::Result<Vec<Folder>> {
         let mut stmt = self.conn.prepare(
-            "SELECT f.id, f.name, f.created_at, COUNT(v.id) FROM folders f LEFT JOIN videos v ON v.folder_id = f.id GROUP BY f.id ORDER BY f.id ASC",
+            "SELECT f.id, f.name, f.parent_id, f.created_at, COUNT(v.id) FROM folders f LEFT JOIN videos v ON v.folder_id = f.id GROUP BY f.id ORDER BY f.id ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(Folder {
                 id: row.get(0)?,
                 name: row.get(1)?,
-                created_at: row.get(2)?,
-                count: row.get(3)?,
+                parent_id: row.get(2)?,
+                created_at: row.get(3)?,
+                count: row.get(4)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1439,14 +1447,15 @@ impl Db {
     /// Get a single folder by id (with video count).
     pub fn get_folder(&self, id: u64) -> anyhow::Result<Option<Folder>> {
         let mut stmt = self.conn.prepare(
-            "SELECT f.id, f.name, f.created_at, COUNT(v.id) FROM folders f LEFT JOIN videos v ON v.folder_id = f.id WHERE f.id = ?1 GROUP BY f.id",
+            "SELECT f.id, f.name, f.parent_id, f.created_at, COUNT(v.id) FROM folders f LEFT JOIN videos v ON v.folder_id = f.id WHERE f.id = ?1 GROUP BY f.id",
         )?;
         match stmt.query_row(params![id], |row| {
             Ok(Folder {
                 id: row.get(0)?,
                 name: row.get(1)?,
-                created_at: row.get(2)?,
-                count: row.get(3)?,
+                parent_id: row.get(2)?,
+                created_at: row.get(3)?,
+                count: row.get(4)?,
             })
         }) {
             Ok(f) => Ok(Some(f)),
@@ -1461,11 +1470,31 @@ impl Db {
         Ok(())
     }
 
-    /// Delete a folder. Videos inside it become unfiled (folder_id = NULL);
-    /// the videos themselves are kept.
+    /// Delete a folder and all of its subfolders. Videos anywhere in the
+    /// subtree become unfiled (folder_id = NULL); the videos are kept.
     pub fn delete_folder(&self, id: u64) -> anyhow::Result<()> {
-        self.conn.execute("UPDATE videos SET folder_id = NULL WHERE folder_id = ?1", params![id])?;
-        self.conn.execute("DELETE FROM folders WHERE id = ?1", params![id])?;
+        // Collect the folder id plus every descendant, walking down the tree.
+        let mut to_delete = vec![id];
+        let mut frontier = vec![id];
+        while let Some(parent) = frontier.pop() {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM folders WHERE parent_id = ?1")?;
+            let kids: Vec<u64> = stmt
+                .query_map(params![parent], |row| row.get(0))?
+                .collect::<Result<Vec<u64>, _>>()?;
+            for k in kids {
+                to_delete.push(k);
+                frontier.push(k);
+            }
+        }
+        for fid in &to_delete {
+            self.conn.execute(
+                "UPDATE videos SET folder_id = NULL WHERE folder_id = ?1",
+                params![fid],
+            )?;
+            self.conn.execute("DELETE FROM folders WHERE id = ?1", params![fid])?;
+        }
         Ok(())
     }
 
@@ -1800,24 +1829,49 @@ mod tests {
         let (db, _dir) = make_db();
         let v1 = db.insert_video(&sample_video("One", "fp-a")).unwrap();
         let v2 = db.insert_video(&sample_video("Two", "fp-b")).unwrap();
-        let fid = db.create_folder("Kids").unwrap();
+        let fid = db.create_folder("Kids", None).unwrap();
         db.set_video_folder(v1, Some(fid)).unwrap();
         db.set_video_folder(v2, Some(fid)).unwrap();
         let folders = db.list_folders().unwrap();
         assert_eq!(folders.len(), 1);
         assert_eq!(folders[0].name, "Kids");
         assert_eq!(folders[0].count, 2);
+        assert_eq!(folders[0].parent_id, None);
         // Renaming works.
         db.rename_folder(fid, "Kids & Family").unwrap();
         assert_eq!(db.get_folder(fid).unwrap().unwrap().name, "Kids & Family");
     }
 
     #[test]
+    fn folder_nesting_and_recursive_delete() {
+        let (db, _dir) = make_db();
+        let v1 = db.insert_video(&sample_video("One", "fp-a")).unwrap();
+        let v2 = db.insert_video(&sample_video("Two", "fp-b")).unwrap();
+        // Parent with one video; child inside it with another.
+        let parent = db.create_folder("Zoo", None).unwrap();
+        let child = db.create_folder("Lemurs", Some(parent)).unwrap();
+        db.set_video_folder(v1, Some(parent)).unwrap();
+        db.set_video_folder(v2, Some(child)).unwrap();
+        assert_eq!(db.get_folder(child).unwrap().unwrap().parent_id, Some(parent));
+        assert_eq!(db.get_folder(parent).unwrap().unwrap().count, 1);
+        assert_eq!(db.get_folder(child).unwrap().unwrap().count, 1);
+        // Deleting the parent deletes the whole subtree and unfiles everything.
+        db.delete_folder(parent).unwrap();
+        assert!(db.get_folder(parent).unwrap().is_none());
+        assert!(db.get_folder(child).unwrap().is_none());
+        assert_eq!(db.list_folders().unwrap().len(), 0);
+        assert_eq!(db.get_video_by_id(v1).unwrap().unwrap().folder_id, None);
+        assert_eq!(db.get_video_by_id(v2).unwrap().unwrap().folder_id, None);
+        // Videos survive.
+        assert_eq!(db.get_video_by_id(v1).unwrap().unwrap().title, "One");
+    }
+
+    #[test]
     fn set_video_folder_moves_between_folders_and_unfiles() {
         let (db, _dir) = make_db();
         let v1 = db.insert_video(&sample_video("One", "fp-a")).unwrap();
-        let f1 = db.create_folder("A").unwrap();
-        let f2 = db.create_folder("B").unwrap();
+        let f1 = db.create_folder("A", None).unwrap();
+        let f2 = db.create_folder("B", None).unwrap();
         db.set_video_folder(v1, Some(f1)).unwrap();
         assert_eq!(db.get_video_by_id(v1).unwrap().unwrap().folder_id, Some(f1));
         // Move to another folder — a video is in at most one.
@@ -1836,7 +1890,7 @@ mod tests {
         let (db, _dir) = make_db();
         let v1 = db.insert_video(&sample_video("One", "fp-a")).unwrap();
         let v2 = db.insert_video(&sample_video("Two", "fp-b")).unwrap();
-        let fid = db.create_folder("Temp").unwrap();
+        let fid = db.create_folder("Temp", None).unwrap();
         db.set_video_folder(v1, Some(fid)).unwrap();
         db.set_video_folder(v2, Some(fid)).unwrap();
         db.delete_folder(fid).unwrap();
@@ -1852,7 +1906,7 @@ mod tests {
     fn delete_video_of_filed_video_leaves_no_dangling_folder_ref() {
         let (db, _dir) = make_db();
         let v1 = db.insert_video(&sample_video("One", "fp-a")).unwrap();
-        let fid = db.create_folder("A").unwrap();
+        let fid = db.create_folder("A", None).unwrap();
         db.set_video_folder(v1, Some(fid)).unwrap();
         assert_eq!(db.get_folder(fid).unwrap().unwrap().count, 1);
         db.delete_video(v1).unwrap();

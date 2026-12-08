@@ -1800,6 +1800,9 @@ struct MergeTagRequest {
 #[derive(Deserialize)]
 struct CreateFolderRequest {
     pub name: String,
+    /// Optional parent folder for nesting (NULL = top level).
+    #[serde(default)]
+    pub parent_id: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -2214,13 +2217,30 @@ async fn create_folder_post(
     }
     let db_guard = state.db.lock().unwrap();
     match db_guard.as_ref() {
-        Some(db) => match db.create_folder(name) {
-            Ok(id) => json_response(StatusCode::CREATED, json!({"id": id})),
-            Err(e) => json_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({"error": e.to_string()}),
-            ),
-        },
+        Some(db) => {
+            // A parent folder must exist when one is given.
+            if let Some(pid) = body.parent_id {
+                match db.get_folder(pid) {
+                    Ok(None) => {
+                        return json_response(StatusCode::NOT_FOUND, json!({"error": "parent folder not found"}));
+                    }
+                    Err(e) => {
+                        return json_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"error": e.to_string()}),
+                        );
+                    }
+                    Ok(Some(_)) => {}
+                }
+            }
+            match db.create_folder(name, body.parent_id) {
+                Ok(id) => json_response(StatusCode::CREATED, json!({"id": id})),
+                Err(e) => json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": e.to_string()}),
+                ),
+            }
+        }
         None => json_response(
             StatusCode::FORBIDDEN,
             json!({"error": "not configured"}),
@@ -2263,8 +2283,8 @@ async fn rename_folder_post(
     }
 }
 
-/// DELETE /api/folders/:id → delete a folder. Videos inside it become
-/// unfiled; the videos themselves are kept.
+/// DELETE /api/folders/:id → delete a folder and its subfolders. Videos
+/// anywhere in the subtree become unfiled; the videos themselves are kept.
 async fn delete_folder_post(
     State(state): State<AppState>,
     PathExtract(id): PathExtract<u64>,
