@@ -474,6 +474,7 @@ function renderConversionQueue(inFlight, notifications) {
             source_exists: j.source_exists,
             source_path: j.source_path,
             remote: j.remote === true,
+            remote_only: j.remote_only === true,
         });
     });
     (notifications || []).forEach(function (r) {
@@ -540,7 +541,7 @@ function renderConversionQueue(inFlight, notifications) {
             ? " <button class='small-btn cq-delete' data-delete-notification='" + item.id + "' title='Delete permanently (full cleanup)'>Delete</button>"
             : "";
 
-        const cancelBtn = isInflight && session.authenticated
+        const cancelBtn = isInflight && item.remote_only !== true && session.authenticated
             ? " <button class='small-btn cq-cancel' data-cancel-job='" + (item.job_id || "") + "'>Cancel</button>"
             : "";
 

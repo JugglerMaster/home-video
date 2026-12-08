@@ -2944,17 +2944,26 @@ async fn list_notifications(State(state): State<AppState>, _req: Request<Body>) 
 
     // Active remote conversion jobs keyed by video_id. Jobs deferred to
     // remote report worker progress only in `conversion_jobs`; the in-memory
-    // queue entry's own pct/text stays stale, so overlay it here.
-    let remote_by_video: std::collections::HashMap<u64, crate::db::RemoteConversionJob> = {
+    // queue entry's own pct/text stays stale, so overlay it here. Titles are
+    // collected in the same lock scope for DB-only entries below.
+    let (remote_by_video, title_by_video): (
+        std::collections::HashMap<u64, crate::db::RemoteConversionJob>,
+        std::collections::HashMap<u64, String>,
+    ) = {
         let db_guard = state.db.lock().unwrap();
         match &*db_guard {
-            Some(db) => db
-                .list_conversion_jobs()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|j| (j.video_id, j))
-                .collect(),
-            None => std::collections::HashMap::new(),
+            Some(db) => {
+                let jobs = db.list_conversion_jobs().unwrap_or_default();
+                let mut titles = std::collections::HashMap::new();
+                for j in &jobs {
+                    if let Ok(Some(v)) = db.get_video_by_id(j.video_id) {
+                        titles.insert(j.video_id, v.title);
+                    }
+                }
+                let map = jobs.into_iter().map(|j| (j.video_id, j)).collect();
+                (map, titles)
+            }
+            None => (std::collections::HashMap::new(), std::collections::HashMap::new()),
         }
     };
 
@@ -3006,7 +3015,7 @@ async fn list_notifications(State(state): State<AppState>, _req: Request<Body>) 
         }
     };
 
-    let inflight_list: Vec<serde_json::Value> = inflight_jobs
+    let mut inflight_list: Vec<serde_json::Value> = inflight_jobs
         .iter()
         .map(|j| {
             let video_id = j.video_id;
@@ -3038,6 +3047,33 @@ async fn list_notifications(State(state): State<AppState>, _req: Request<Body>) 
             })
         })
         .collect();
+
+    // Active remote jobs with no in-memory queue entry (e.g. the server
+    // restarted while the worker was converting) still belong in the
+    // in-flight list — the DB is the source of truth for remote jobs.
+    // `remote_only` tells the UI these are display-only (no in-memory job
+    // to cancel/retry).
+    let covered: HashSet<u64> = inflight_jobs.iter().filter_map(|j| j.video_id).collect();
+    for (vid, rj) in &remote_by_video {
+        if covered.contains(vid) {
+            continue;
+        }
+        inflight_list.push(json!({
+            "id": rj.id,
+            "video_id": *vid,
+            "title": title_by_video.get(vid).cloned().unwrap_or_default(),
+            "url": serde_json::Value::Null,
+            "source_exists": true,
+            "status": "converting",
+            "progress_text": rj.progress_text,
+            "progress_pct": rj.progress_pct,
+            "error": rj.error,
+            "remote": true,
+            "remote_only": true,
+            "created_at": rj.created_at,
+            "updated_at": rj.updated_at,
+        }));
+    }
 
     let inflight_count = inflight_list.len();
     json_response(
@@ -4728,6 +4764,20 @@ mod tests {
         assert_eq!(inflight[0]["remote"], serde_json::Value::Bool(true));
         assert_eq!(inflight[0]["progress_pct"], serde_json::json!(11.5));
         assert_eq!(inflight[0]["progress_text"], serde_json::json!("56 segments written"));
+
+        // With no in-memory queue entry (e.g. after a server restart), the
+        // DB-backed remote job must still surface — display-only.
+        state.queue.lock().unwrap().remove(job_id);
+        let resp = remote_json(&state, "GET", "/api/notifications", "", &[]).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&http_body(resp).await).unwrap();
+        let inflight = body["in_flight"].as_array().unwrap();
+        assert_eq!(inflight.len(), 1);
+        assert_eq!(inflight[0]["video_id"], serde_json::Value::from(video_id));
+        assert_eq!(inflight[0]["remote"], serde_json::Value::Bool(true));
+        assert_eq!(inflight[0]["remote_only"], serde_json::Value::Bool(true));
+        assert_eq!(inflight[0]["progress_pct"], serde_json::json!(11.5));
+        assert_eq!(inflight[0]["title"], serde_json::json!("Remote Alpha"));
     }
 
     #[tokio::test]
