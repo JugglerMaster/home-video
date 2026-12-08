@@ -612,6 +612,7 @@ pub async fn ingest(
                     playback_position: 0.0,
                     favorite: false,
                     audio_path: String::new(),
+                    folder_id: None,
                 };
                 db.insert_video(&v)?
             }

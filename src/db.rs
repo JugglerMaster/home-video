@@ -34,9 +34,9 @@ pub struct Tag {
     pub count: u64,
 }
 
-/// A collection (grouping of videos with an explicit order).
+/// A folder — a named group videos can be filed into (at most one per video).
 #[derive(Clone, Debug, serde::Serialize)]
-pub struct Collection {
+pub struct Folder {
     pub id: u64,
     pub name: String,
     pub created_at: String,
@@ -69,6 +69,7 @@ pub struct Video {
     pub playback_position: f64,
     pub favorite: bool,
     pub audio_path: String,
+    pub folder_id: Option<u64>,
 }
 
 fn now_unix() -> i64 {
@@ -181,17 +182,10 @@ impl Db {
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
                 name       TEXT NOT NULL UNIQUE,
                 created_at TEXT NOT NULL
-            ); CREATE TABLE IF NOT EXISTS collections (
+            ); CREATE TABLE IF NOT EXISTS folders (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
                 name       TEXT NOT NULL,
                 created_at TEXT NOT NULL
-            ); CREATE TABLE IF NOT EXISTS collection_items (
-                collection_id INTEGER NOT NULL,
-                video_id      INTEGER NOT NULL,
-                position      INTEGER NOT NULL,
-                PRIMARY KEY (collection_id, video_id),
-                FOREIGN KEY (collection_id) REFERENCES collections(id) ON DELETE CASCADE,
-                FOREIGN KEY (video_id) REFERENCES videos(id) ON DELETE CASCADE
             ); CREATE TABLE IF NOT EXISTS queue (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
                 video_id   INTEGER NOT NULL,
@@ -230,11 +224,18 @@ impl Db {
         self.add_column_if_missing("videos", "playback_position", "REAL NOT NULL DEFAULT 0")?;
         self.add_column_if_missing("videos", "favorite", "INTEGER NOT NULL DEFAULT 0")?;
         self.add_column_if_missing("videos", "audio_path", "TEXT")?;
+        // Folders: videos.folder_id (NULL = unfiled). A video belongs to at
+        // most one folder; the folder row itself lives in `folders`.
+        self.add_column_if_missing("videos", "folder_id", "INTEGER")?;
+        // Legacy: the old collections feature was replaced by folders.
+        self.conn.execute("DROP TABLE IF EXISTS collection_items", [])?;
+        self.conn.execute("DROP TABLE IF EXISTS collections", [])?;
         // Create indexes (after migration, so existing DBs have the columns).
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_queue_video ON queue(video_id)", [])?;
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_conversion_jobs_video ON conversion_jobs(video_id)", [])?;
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_conversion_jobs_expires ON conversion_jobs(lease_expires_at)", [])?;
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_favorite ON videos(favorite)", [])?;
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_folder ON videos(folder_id)", [])?;
         // Notifications: one row per video (or per orphan job) so dismissal is
         // persisted server-side and both notification surfaces load the same
         // list. Partial unique indexes on video_id / job_id keep the rows
@@ -268,15 +269,15 @@ impl Db {
         // Rebuild the FTS index so existing rows are searchable (S4).
         self.backfill_fts()?;
         // Backfill the tags taxonomy from existing free-text tags (S10).
-        self.backfill_tags_and_collections()?;
+        self.backfill_tags()?;
         Ok(())
     }
 
     /// Add a column to `table` if it is not already present. No-op (and no
     /// error) when the column already exists, so migrations are idempotent.
-    /// Create the tags taxonomy and collections tables, and backfill the
-    /// taxonomy from existing free-text tags (idempotent).
-    pub fn backfill_tags_and_collections(&self) -> anyhow::Result<()> {
+    /// Create the tags taxonomy and backfill it from existing free-text tags
+    /// (idempotent).
+    pub fn backfill_tags(&self) -> anyhow::Result<()> {
         self.sync_tag_rows()?;
         Ok(())
     }
@@ -360,6 +361,7 @@ impl Db {
                 playback_position: row.get(15)?,
                 favorite: row.get(16)?,
                 audio_path: row.get::<_, Option<String>>(17)?.unwrap_or_default(),
+                folder_id: row.get(18)?,
             })
         })?;
         let mut out = Vec::new();
@@ -405,6 +407,7 @@ impl Db {
                 playback_position: row.get(15)?,
                 favorite: row.get(16)?,
                 audio_path: row.get::<_, Option<String>>(17)?.unwrap_or_default(),
+                folder_id: row.get(18)?,
             })
         })?;
         let mut out = Vec::new();
@@ -495,6 +498,7 @@ impl Db {
                 playback_position: row.get(15)?,
                 favorite: row.get(16)?,
                 audio_path: row.get::<_, Option<String>>(17)?.unwrap_or_default(),
+                folder_id: row.get(18)?,
             })
         })?;
         let mut out = Vec::new();
@@ -801,7 +805,7 @@ impl Db {
     /// Get a video by id. Returns `None` if the video does not exist.
     pub fn get_video_by_id(&self, id: u64) -> anyhow::Result<Option<Video>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, fingerprint, path, title, description, tags, duration, resolution, codec, size, bitrate, created_at, updated_at, hls_m3u8, thumbnail_path, playback_position, favorite, audio_path FROM videos WHERE id = ?1",
+            "SELECT id, fingerprint, path, title, description, tags, duration, resolution, codec, size, bitrate, created_at, updated_at, hls_m3u8, thumbnail_path, playback_position, favorite, audio_path, folder_id FROM videos WHERE id = ?1",
         )?;
         match stmt.query_row(params![id], |row| {
             Ok(Video {
@@ -823,6 +827,7 @@ impl Db {
                 playback_position: row.get(15)?,
                 favorite: row.get(16)?,
                 audio_path: row.get::<_, Option<String>>(17)?.unwrap_or_default(),
+                folder_id: row.get(18)?,
             })
         }) {
             Ok(v) => Ok(Some(v)),
@@ -848,7 +853,7 @@ impl Db {
     /// unplayable; only the HLS is required to play.
     pub fn get_unplayable_videos(&self) -> anyhow::Result<Vec<Video>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, fingerprint, path, title, description, tags, duration, resolution, codec, size, bitrate, created_at, updated_at, hls_m3u8, thumbnail_path, playback_position, favorite, audio_path FROM videos WHERE hls_m3u8 = '' ORDER BY created_at DESC",
+            "SELECT id, fingerprint, path, title, description, tags, duration, resolution, codec, size, bitrate, created_at, updated_at, hls_m3u8, thumbnail_path, playback_position, favorite, audio_path, folder_id FROM videos WHERE hls_m3u8 = '' ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(Video {
@@ -870,6 +875,7 @@ impl Db {
                 playback_position: row.get(15)?,
                 favorite: row.get(16)?,
                 audio_path: row.get::<_, Option<String>>(17)?.unwrap_or_default(),
+                folder_id: row.get(18)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1215,6 +1221,7 @@ impl Db {
                 playback_position: row.get(15)?,
                 favorite: row.get(16)?,
                 audio_path: row.get::<_, Option<String>>(17)?.unwrap_or_default(),
+                folder_id: row.get(18)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1398,33 +1405,24 @@ impl Db {
         Ok(())
     }
 
-    // ---- Collections (unordered-but-orderable library groupings) ----
+    // ---- Folders (flat library organization; a video is in at most one) ----
 
-    /// Create a collection, optionally with initial items (in given order).
-    pub fn create_collection(&self, name: &str, video_ids: Option<Vec<u64>>) -> anyhow::Result<u64> {
+    /// Create a folder. Returns the new row id.
+    pub fn create_folder(&self, name: &str) -> anyhow::Result<u64> {
         let mut stmt = self.conn.prepare(
-            "INSERT INTO collections (name, created_at) VALUES (?1, ?2)",
+            "INSERT INTO folders (name, created_at) VALUES (?1, ?2)",
         )?;
         stmt.execute(params![name, now()])?;
-        let id = self.conn.last_insert_rowid() as u64;
-        if let Some(ids) = video_ids {
-            for (i, video_id) in ids.iter().enumerate() {
-                self.conn.execute(
-                    "INSERT OR IGNORE INTO collection_items (collection_id, video_id, position) VALUES (?1, ?2, ?3)",
-                    params![id, video_id, i as i64],
-                )?;
-            }
-        }
-        Ok(id)
+        Ok(self.conn.last_insert_rowid() as u64)
     }
 
-    /// List all collections (id, name, created_at, item count).
-    pub fn list_collections(&self) -> anyhow::Result<Vec<Collection>> {
+    /// List all folders (id, name, created_at, video count), oldest first.
+    pub fn list_folders(&self) -> anyhow::Result<Vec<Folder>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, created_at, COUNT(ci.video_id) FROM collections c LEFT JOIN collection_items ci ON ci.collection_id = c.id GROUP BY c.id ORDER BY c.id DESC",
+            "SELECT f.id, f.name, f.created_at, COUNT(v.id) FROM folders f LEFT JOIN videos v ON v.folder_id = f.id GROUP BY f.id ORDER BY f.id ASC",
         )?;
         let rows = stmt.query_map([], |row| {
-            Ok(Collection {
+            Ok(Folder {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 created_at: row.get(2)?,
@@ -1438,125 +1436,46 @@ impl Db {
         Ok(out)
     }
 
-    /// Get a single collection by id (with item count).
-    pub fn get_collection(&self, id: u64) -> anyhow::Result<Option<Collection>> {
+    /// Get a single folder by id (with video count).
+    pub fn get_folder(&self, id: u64) -> anyhow::Result<Option<Folder>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, created_at, COUNT(ci.video_id) FROM collections c LEFT JOIN collection_items ci ON ci.collection_id = c.id WHERE c.id = ?1 GROUP BY c.id",
+            "SELECT f.id, f.name, f.created_at, COUNT(v.id) FROM folders f LEFT JOIN videos v ON v.folder_id = f.id WHERE f.id = ?1 GROUP BY f.id",
         )?;
         match stmt.query_row(params![id], |row| {
-            Ok(Collection {
+            Ok(Folder {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 created_at: row.get(2)?,
                 count: row.get(3)?,
             })
         }) {
-            Ok(c) => Ok(Some(c)),
+            Ok(f) => Ok(Some(f)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(anyhow::anyhow!("get_collection: {e}")),
+            Err(e) => Err(anyhow::anyhow!("get_folder: {e}")),
         }
     }
 
-    /// Videos in a collection, in position order.
-    pub fn get_collection_videos(&self, collection_id: u64) -> anyhow::Result<Vec<Video>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT v.* FROM collection_items ci
-             JOIN videos v ON v.id = ci.video_id
-             WHERE ci.collection_id = ?1
-             ORDER BY ci.position ASC",
-        )?;
-        let rows = stmt.query_map(params![collection_id], |row| {
-            Ok(Video {
-                id: row.get(0)?,
-                fingerprint: row.get(1)?,
-                path: row.get(2)?,
-                title: row.get(3)?,
-                description: row.get(4)?,
-                tags: row.get(5)?,
-                duration: row.get(6)?,
-                resolution: row.get(7)?,
-                codec: row.get(8)?,
-                size: row.get(9)?,
-                bitrate: row.get(10)?,
-                created_at: row.get(11)?,
-                updated_at: row.get(12)?,
-                hls_m3u8: row.get(13)?,
-                thumbnail_path: row.get(14)?,
-                playback_position: row.get(15)?,
-                favorite: row.get(16)?,
-                audio_path: row.get::<_, Option<String>>(17)?.unwrap_or_default(),
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
-    }
-
-    /// Rename a collection.
-    pub fn rename_collection(&self, id: u64, name: &str) -> anyhow::Result<()> {
-        let mut stmt = self.conn.prepare("UPDATE collections SET name = ?1 WHERE id = ?2")?;
-        stmt.execute(params![name, id])?;
+    /// Rename a folder.
+    pub fn rename_folder(&self, id: u64, name: &str) -> anyhow::Result<()> {
+        self.conn.execute("UPDATE folders SET name = ?1 WHERE id = ?2", params![name, id])?;
         Ok(())
     }
 
-    /// Delete a collection (items are removed by ON DELETE CASCADE).
-    pub fn delete_collection(&self, id: u64) -> anyhow::Result<()> {
-        self.conn.execute("DELETE FROM collection_items WHERE collection_id = ?1", params![id])?;
-        self.conn.execute("DELETE FROM collections WHERE id = ?1", params![id])?;
+    /// Delete a folder. Videos inside it become unfiled (folder_id = NULL);
+    /// the videos themselves are kept.
+    pub fn delete_folder(&self, id: u64) -> anyhow::Result<()> {
+        self.conn.execute("UPDATE videos SET folder_id = NULL WHERE folder_id = ?1", params![id])?;
+        self.conn.execute("DELETE FROM folders WHERE id = ?1", params![id])?;
         Ok(())
     }
 
-    /// Add a video to a collection (position = next). No-op if present.
-    pub fn add_collection_item(&self, collection_id: u64, video_id: u64) -> anyhow::Result<()> {
-        let mut stmt = self.conn.prepare(
-            "SELECT MAX(position) AS max_p FROM collection_items WHERE collection_id = ?1",
-        )?;
-        let max_p: Option<i64> = stmt.query_row(params![collection_id], |row| row.get(0))?;
-        let position = max_p.map(|p| p + 1).unwrap_or(0);
+    /// Move a video into a folder, or out of any folder when `folder_id` is
+    /// None (unfiled).
+    pub fn set_video_folder(&self, video_id: u64, folder_id: Option<u64>) -> anyhow::Result<()> {
         self.conn.execute(
-            "INSERT OR IGNORE INTO collection_items (collection_id, video_id, position) VALUES (?1, ?2, ?3)",
-            params![collection_id, video_id, position],
+            "UPDATE videos SET folder_id = ?1 WHERE id = ?2",
+            params![folder_id, video_id],
         )?;
-        Ok(())
-    }
-
-    /// Remove a video from a collection.
-    pub fn remove_collection_item(&self, collection_id: u64, video_id: u64) -> anyhow::Result<()> {
-        self.conn.execute(
-            "DELETE FROM collection_items WHERE collection_id = ?1 AND video_id = ?2",
-            params![collection_id, video_id],
-        )?;
-        Ok(())
-    }
-
-    /// Reorder a collection's items. `ordered_ids` must contain every item
-    /// currently in the collection (missing ids are appended, stale ids are
-    /// ignored). Positions are rewritten positional, starting at 0.
-    pub fn reorder_collection(&self, collection_id: u64, ordered_ids: Vec<u64>) -> anyhow::Result<()> {
-        // Current items.
-        let mut stmt = self.conn.prepare(
-            "SELECT video_id FROM collection_items WHERE collection_id = ?1",
-        )?;
-        let current: Vec<u64> = stmt.query_map(params![collection_id], |row| row.get(0))?.collect::<Result<Vec<u64>, _>>()?;
-
-        // Guard against missing ids by appending any not listed.
-        let mut seen = std::collections::HashSet::new();
-        for id in &ordered_ids {
-            seen.insert(*id);
-        }
-        let mut final_order = ordered_ids.clone();
-        for id in current.iter() {
-            if !seen.contains(id) {
-                final_order.push(*id);
-            }
-        }
-
-        let mut stmt = self.conn.prepare("UPDATE collection_items SET position = ?1 WHERE collection_id = ?2 AND video_id = ?3")?;
-        for (i, video_id) in final_order.iter().enumerate() {
-            stmt.execute(params![i as i64, collection_id, video_id])?;
-        }
         Ok(())
     }
 }
@@ -1586,6 +1505,7 @@ mod tests {
             playback_position: 0.0,
             favorite: false,
             audio_path: String::new(),
+            folder_id: None,
         }
     }
 
@@ -1876,61 +1796,67 @@ mod tests {
     }
 
     #[test]
-    fn insert_video_creates_collection_and_lists_in_order() {
+    fn folder_crud_and_video_count() {
         let (db, _dir) = make_db();
         let v1 = db.insert_video(&sample_video("One", "fp-a")).unwrap();
         let v2 = db.insert_video(&sample_video("Two", "fp-b")).unwrap();
-        let cid = db.create_collection("Rust", None).unwrap();
-        db.add_collection_item(cid, v1).unwrap();
-        db.add_collection_item(cid, v2).unwrap();
-        let detail = db.get_collection_videos(cid).unwrap();
-        assert_eq!(detail.len(), 2);
-        assert_eq!(detail[0].title, "One");
-        assert_eq!(detail[1].title, "Two");
-        let v3 = db.insert_video(&sample_video("Three", "fp-c")).unwrap();
-        let v4 = db.insert_video(&sample_video("Four", "fp-d")).unwrap();
-        let cid2 = db.create_collection("Parallel", Some(vec![v3, v4])).unwrap();
-        let detail2 = db.get_collection_videos(cid2).unwrap();
-        assert_eq!(detail2.len(), 2);
-        let collections = db.list_collections().unwrap();
-        assert_eq!(collections.len(), 2);
-        assert_eq!(collections[0].count, 2, "newest first");
+        let fid = db.create_folder("Kids").unwrap();
+        db.set_video_folder(v1, Some(fid)).unwrap();
+        db.set_video_folder(v2, Some(fid)).unwrap();
+        let folders = db.list_folders().unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].name, "Kids");
+        assert_eq!(folders[0].count, 2);
+        // Renaming works.
+        db.rename_folder(fid, "Kids & Family").unwrap();
+        assert_eq!(db.get_folder(fid).unwrap().unwrap().name, "Kids & Family");
     }
 
     #[test]
-    fn delete_video_drops_collection_items_silently() {
+    fn set_video_folder_moves_between_folders_and_unfiles() {
         let (db, _dir) = make_db();
         let v1 = db.insert_video(&sample_video("One", "fp-a")).unwrap();
-        let cid = db.create_collection("Rust", None).unwrap();
-        db.add_collection_item(cid, v1).unwrap();
-        assert_eq!(db.get_collection_videos(cid).unwrap().len(), 1);
+        let f1 = db.create_folder("A").unwrap();
+        let f2 = db.create_folder("B").unwrap();
+        db.set_video_folder(v1, Some(f1)).unwrap();
+        assert_eq!(db.get_video_by_id(v1).unwrap().unwrap().folder_id, Some(f1));
+        // Move to another folder — a video is in at most one.
+        db.set_video_folder(v1, Some(f2)).unwrap();
+        assert_eq!(db.get_video_by_id(v1).unwrap().unwrap().folder_id, Some(f2));
+        assert_eq!(db.get_folder(f1).unwrap().unwrap().count, 0);
+        assert_eq!(db.get_folder(f2).unwrap().unwrap().count, 1);
+        // Unfile.
+        db.set_video_folder(v1, None).unwrap();
+        assert_eq!(db.get_video_by_id(v1).unwrap().unwrap().folder_id, None);
+        assert_eq!(db.get_folder(f2).unwrap().unwrap().count, 0);
+    }
+
+    #[test]
+    fn delete_folder_unfiles_videos_and_keeps_them() {
+        let (db, _dir) = make_db();
+        let v1 = db.insert_video(&sample_video("One", "fp-a")).unwrap();
+        let v2 = db.insert_video(&sample_video("Two", "fp-b")).unwrap();
+        let fid = db.create_folder("Temp").unwrap();
+        db.set_video_folder(v1, Some(fid)).unwrap();
+        db.set_video_folder(v2, Some(fid)).unwrap();
+        db.delete_folder(fid).unwrap();
+        assert!(db.get_folder(fid).unwrap().is_none());
+        // Videos survive, now unfiled.
+        let v = db.get_video_by_id(v1).unwrap().unwrap();
+        assert_eq!(v.title, "One");
+        assert_eq!(v.folder_id, None);
+        assert_eq!(db.list_folders().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn delete_video_of_filed_video_leaves_no_dangling_folder_ref() {
+        let (db, _dir) = make_db();
+        let v1 = db.insert_video(&sample_video("One", "fp-a")).unwrap();
+        let fid = db.create_folder("A").unwrap();
+        db.set_video_folder(v1, Some(fid)).unwrap();
+        assert_eq!(db.get_folder(fid).unwrap().unwrap().count, 1);
         db.delete_video(v1).unwrap();
-        assert_eq!(db.get_collection_videos(cid).unwrap().len(), 0);
-    }
-
-    #[test]
-    fn reorder_collection_sets_positions_consistent_order() {
-        let (db, _dir) = make_db();
-        let v1 = db.insert_video(&sample_video("One", "fp-a")).unwrap();
-        let v2 = db.insert_video(&sample_video("Two", "fp-b")).unwrap();
-        let v3 = db.insert_video(&sample_video("Three", "fp-c")).unwrap();
-        let cid = db.create_collection("Rust", None).unwrap();
-        db.add_collection_item(cid, v1).unwrap();
-        db.add_collection_item(cid, v2).unwrap();
-        db.add_collection_item(cid, v3).unwrap();
-        db.reorder_collection(cid, vec![v3, v1, v2]).unwrap();
-        let detail = db.get_collection_videos(cid).unwrap();
-        assert_eq!(detail[0].title, "Three");
-        assert_eq!(detail[1].title, "One");
-        assert_eq!(detail[2].title, "Two");
-    }
-
-    #[test]
-    fn create_collection_with_empty_name_is_rejected_by_caller_not_db() {
-        // Name is a free string; the UI rejects empties. The DB does not reject.
-        let (db, _dir) = make_db();
-        let cid = db.create_collection("", None).unwrap();
-        assert_eq!(db.get_collection(cid).unwrap().unwrap().name, "");
+        assert_eq!(db.get_folder(fid).unwrap().unwrap().count, 0);
     }
 
     #[test]

@@ -91,6 +91,7 @@ mod tests {
             playback_position: 0.0,
             favorite,
             audio_path: String::new(),
+            folder_id: None,
         }
     }
 

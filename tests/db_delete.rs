@@ -34,6 +34,7 @@ fn sample_video(title: &str, fp: &str) -> Video {
         playback_position: 0.0,
         favorite: false,
         audio_path: String::new(),
+        folder_id: None,
     }
 }
 

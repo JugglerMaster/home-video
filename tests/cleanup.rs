@@ -69,6 +69,7 @@ fn sample_video(dir: &Path, title: &str) -> home_video::db::Video {
         playback_position: 0.0,
         favorite: false,
         audio_path: String::new(),
+        folder_id: None,
     }
 }
 

@@ -35,7 +35,7 @@ function activate(name) {
     } catch (e) {}
     if (name === "library") {
         renderLibrary();
-        loadTagsAndCollections();
+        loadTagsAndFolders();
     }
     if (name === "playlist") loadPlaylists();
     if (name === "queue") loadConversionQueue();
@@ -347,7 +347,7 @@ function renderLibraryCards() {
         const badge = v.m3u8 ? "" : "<div class='card-badge'>Not playable</div>";
         const checked = selectedIds.has(v.id) ? "checked" : "";
         const fav = v.favorite ? "active" : "";
-        return "<div class='card' data-id='" + v.id + "'>" +
+        return "<div class='card' data-id='" + v.id + "' draggable='true'>" +
             "<label class='card-checkbox-label'>" +
                 "<input type='checkbox' class='card-checkbox' value='" + v.id + "'>" + checked +
             "</label>" +
@@ -362,9 +362,13 @@ function renderLibraryCards() {
     const emptyEl = document.getElementById("empty");
     if (!filteredVideos || filteredVideos.length === 0) {
         const isSearching = videos.length > 0;
-        emptyEl.textContent = isSearching
-            ? "No videos match your search."
-            : "No videos yet. Add a watch dir in Admin and import a YouTube video.";
+        if (activeFolder !== null && isSearching) {
+            emptyEl.textContent = "No videos in this folder.";
+        } else {
+            emptyEl.textContent = isSearching
+                ? "No videos match your search."
+                : "No videos yet. Add a watch dir in Admin and import a YouTube video.";
+        }
         emptyEl.style.display = "block";
     } else {
         emptyEl.style.display = "none";
@@ -374,6 +378,15 @@ function renderLibraryCards() {
             // Don't trigger navigation when the checkbox or favorite star is clicked.
             if (e.target.classList.contains("card-checkbox") || e.target.classList.contains("fav-star")) return;
             loadVideo(parseInt(card.dataset.id));
+        });
+        // Drag a card onto a folder chip to file it.
+        card.addEventListener("dragstart", function (e) {
+            e.dataTransfer.setData("text/plain", card.dataset.id);
+            e.dataTransfer.effectAllowed = "move";
+            card.classList.add("dragging");
+        });
+        card.addEventListener("dragend", function () {
+            card.classList.remove("dragging");
         });
     });
     el.querySelectorAll(".card-checkbox").forEach(function (cb) {
@@ -410,9 +423,18 @@ function applyFilters() {
          v.description.toLowerCase().includes(q) ||
          v.tags.toLowerCase().includes(q)) &&
         (codec === "" || v.codec.toLowerCase().includes(codec)) &&
-        (!favOnly || v.favorite)
+        (!favOnly || v.favorite) &&
+        folderMatches(v)
     );
     renderLibraryCards();
+}
+
+// Does a video pass the active folder filter? activeFolder is null (all),
+// "unfiled" (videos in no folder), or a folder id.
+function folderMatches(v) {
+    if (activeFolder === null) return true;
+    if (activeFolder === "unfiled") return v.folder_id == null;
+    return v.folder_id === activeFolder;
 }
 
 function renderLibrary() {
@@ -421,6 +443,8 @@ function renderLibrary() {
     fetchJson("/api/videos?" + qs).then((data) => {
         videos = data;
         applyFilters();
+        // Folder chip counts (All/Unfiled) depend on the video list.
+        renderFoldersBar();
         updateSyncStatus("Synced " + new Date().toLocaleTimeString());
         loadQueue();
     }).catch(() => {
@@ -731,7 +755,7 @@ function updateSyncStatus(text) {
 function updateSelectedCount() {
     const el = document.getElementById("selected-count");
     if (el) el.textContent = selectedIds.size > 0 ? selectedIds.size + " selected" : "";
-    const bulkBtn = document.getElementById("bulk-collection-btn");
+    const bulkBtn = document.getElementById("bulk-folder-btn");
     if (bulkBtn) {
         bulkBtn.style.display = selectedIds.size > 0 ? "inline-block" : "none";
         const countEl = document.getElementById("selected-count-btn");
@@ -781,21 +805,24 @@ document.getElementById("delete-selected-btn").addEventListener("click", functio
                 }
                 if (!failed.length && err) err.textContent = "";
                 renderLibrary();
-                loadTagsAndCollections();
+                loadTagsAndFolders();
             }
         });
     });
 });
 
 // ---------------------------------------------------------------------------
-// Tags + Collections (Library management)
+// Tags + Folders (Library management)
 // ---------------------------------------------------------------------------
 
 let activeTag = null;
 let tagsData = [];
-let collectionsData = [];
+let foldersData = [];
+// Folder filter state: null = all videos, "unfiled" = videos in no folder,
+// otherwise the id of a folder.
+let activeFolder = null;
 
-function loadTagsAndCollections() {
+function loadTagsAndFolders() {
     fetchJson("/api/tags").then(function (list) {
         tagsData = list || [];
         renderTagsBar();
@@ -803,12 +830,16 @@ function loadTagsAndCollections() {
         tagsData = [];
         renderTagsBar();
     });
-    fetchJson("/api/collections").then(function (list) {
-        collectionsData = list || [];
-        renderCollectionsList();
+    loadFolders();
+}
+
+function loadFolders() {
+    fetchJson("/api/folders").then(function (list) {
+        foldersData = list || [];
+        renderFoldersBar();
     }).catch(function () {
-        collectionsData = [];
-        renderCollectionsList();
+        foldersData = [];
+        renderFoldersBar();
     });
 }
 
@@ -865,7 +896,7 @@ function dropTagFromName(name) {
     if (!confirm("Delete tag '" + name + "'? Videos will lose this tag.")) return;
     fetch("/api/tags/" + encodeURIComponent(name), { method: "DELETE" }).then(function (r) {
         if (r.ok) {
-            loadTagsAndCollections();
+            loadTagsAndFolders();
             applyFilters();
         }
     }).catch(function () {});
@@ -879,7 +910,7 @@ function renameTag(oldName, newName) {
         body: JSON.stringify({ old: oldName, new: newName }),
     }).then(function (r) {
         if (r.ok) {
-            loadTagsAndCollections();
+            loadTagsAndFolders();
             applyFilters();
         }
     }).catch(function () {});
@@ -893,153 +924,174 @@ function mergeTag(oldName, newName) {
         body: JSON.stringify({ old: oldName, new: newName }),
     }).then(function (r) {
         if (r.ok) {
-            loadTagsAndCollections();
+            loadTagsAndFolders();
             applyFilters();
         }
     }).catch(function () {});
 }
 
-function renderCollectionsList() {
-    const el = document.getElementById("collections-list");
+// --- Folders ----------------------------------------------------------------
+
+// One folder chip. `key` is null (All), "unfiled", or a folder id.
+function folderChip(key, name, count) {
+    const active = activeFolder === key ? " active" : "";
+    const dataKey = key === null ? "" : key;
+    let html = "<span class='folder-chip" + active + "' data-key='" + dataKey + "'>";
+    html += "<button type='button' class='folder-chip-toggle' data-key='" + dataKey + "'>" +
+        esc(name) + " <span class='tag-count'>" + count + "</span></button>";
+    if (typeof key === "number" && session.authenticated) {
+        html += "<span class='tag-actions'>" +
+            "<button type='button' class='tag-action-btn' data-action='rename' data-id='" + key + "' title='Rename folder'>&#9998;</button>" +
+            "<button type='button' class='tag-action-btn' data-action='delete' data-id='" + key + "' title='Delete folder'>&#10008;</button>" +
+            "</span>";
+    }
+    html += "</span>";
+    return html;
+}
+
+function renderFoldersBar() {
+    const el = document.getElementById("folders-bar");
     if (!el) return;
-    const rows = collectionsData.map(function (c) {
-
-        return "<div class='collection-card' data-id='" + c.id + "'>" +
-            "<div class='collection-header'>" +
-                "<span class='collection-name'>" + esc(c.name) + "</span>" +
-                "<span class='collection-count'>" + (c.count || 0) + " videos</span>" +
-                (session.authenticated ?
-                    "<button class='small-btn collection-rename' type='button' data-id='" + c.id + "' title='Rename'>&#9998;</button>" +
-                    "<button class='small-btn collection-delete' type='button' data-id='" + c.id + "' title='Delete'>&#10008;</button>"
-                    : "") +
-            "</div>" +
-            "<div class='collection-hint'>Loading items\u2026</div>" +
-            "<ol class='collection-items' data-id='" + c.id + "'></ol>" +
-        "</div>";
-    }).join("");
-    el.innerHTML = rows || "<p class='collections-empty'>No collections yet.</p>";
-    collectionsData.forEach(function (c) {
-        loadCollectionItems(c.id);
+    const unfiledCount = videos.filter(function (v) { return v.folder_id == null; }).length;
+    const chips = [folderChip(null, "All", videos.length), folderChip("unfiled", "Unfiled", unfiledCount)];
+    foldersData.forEach(function (f) {
+        chips.push(folderChip(f.id, f.name, f.count));
     });
-    el.querySelectorAll(".collection-rename").forEach(function (btn) {
+    el.innerHTML = chips.join("");
+
+    el.querySelectorAll(".folder-chip-toggle").forEach(function (btn) {
         btn.addEventListener("click", function () {
-            const id = parseInt(btn.dataset.id);
-            const current = collectionsData.find((c) => c.id === id);
-            const newName = prompt("Rename collection:", current ? current.name : "");
-            if (newName === null) return;
-            fetch("/api/collections/" + id, {
-                method: "PUT",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ name: newName }),
-            }).then(function (r) {
-                if (r.ok) loadTagsAndCollections();
-            }).catch(function () {});
+            const raw = btn.dataset.key;
+            const key = raw === "" ? null : (raw === "unfiled" ? "unfiled" : parseInt(raw));
+            // Clicking the active chip toggles the filter off (back to All).
+            activeFolder = activeFolder === key ? null : key;
+            applyFilters();
+            renderFoldersBar();
         });
     });
-    el.querySelectorAll(".collection-delete").forEach(function (btn) {
-        btn.addEventListener("click", function () {
-            const id = parseInt(btn.dataset.id);
-            const c = collectionsData.find((c) => c.id === id);
-            if (!confirm("Delete collection '" + (c ? c.name : id) + "'? Videos are not deleted.")) return;
-            fetch("/api/collections/" + id, { method: "DELETE" }).then(function (r) {
-                if (r.ok) loadTagsAndCollections();
-            }).catch(function () {});
+
+    if (!session.authenticated) return;
+
+    // Drop targets: drag a video card onto a chip to file it. Folder chips
+    // file into that folder; the Unfiled chip takes videos out of folders.
+    el.querySelectorAll(".folder-chip").forEach(function (chip) {
+        // "All" is a view, not a filing destination — no drops there.
+        if (chip.dataset.key === "") return;
+        chip.addEventListener("dragover", function (e) {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "move";
+            chip.classList.add("drop-target");
+        });
+        chip.addEventListener("dragleave", function () {
+            chip.classList.remove("drop-target");
+        });
+        chip.addEventListener("drop", function (e) {
+            e.preventDefault();
+            chip.classList.remove("drop-target");
+            const videoId = parseInt(e.dataTransfer.getData("text/plain"));
+            if (!videoId) return;
+            const raw = chip.dataset.key;
+            const folderId = raw === "" || raw === "unfiled" ? null : parseInt(raw);
+            moveVideoToFolder(videoId, folderId);
         });
     });
-}
 
-function loadCollectionItems(collectionId) {
-    fetchJson("/api/collections/" + collectionId).then(function (detail) {
-        const ol = document.querySelector(".collection-items[data-id='" + collectionId + "']");
-        if (!ol) return;
-        const hint = ol.previousElementSibling;
-        if (hint) hint.textContent = "";
-        const itemsHtml = detail.items.map(function (item, idx) {
-            const canReorder = session.authenticated;
-            const canAddMore = session.authenticated;
-            return "<li class='collection-item' data-vid='" + item.video_id + "'>" +
-                "<span class='collection-item-title'>" + esc(item.title || "(untitled)") + "</span>" +
-                "<span class='collection-item-dur'>" + formatDuration(item.duration) + "</span>" +
-                (canReorder ?
-                    "<button class='tiny-btn move-up' type='button' data-id='" + collectionId + "' data-vid='" + item.video_id + "' title='Move up'>&#9650;</button>" +
-                    "<button class='tiny-btn move-down' type='button' data-id='" + collectionId + "' data-vid='" + item.video_id + "' title='Move down'>&#9660;</button>" +
-                    "<button class='tiny-btn remove-item' type='button' data-id='" + collectionId + "' data-vid='" + item.video_id + "' title='Remove'>&#10008;</button>"
-                    : "") +
-                "</li>";
-        }).join("");
-        ol.innerHTML = itemsHtml + (detail.items.length === 0 ? "<li class='collection-empty-item'>No videos yet</li>" : "");
-        // Dock the chips for adding remove-item buttons: move up/down/remove events
-        ol.querySelectorAll(".move-up, .move-down, .remove-item").forEach(function (btn) {
-            btn.addEventListener("click", function () {
-                const vid = parseInt(btn.dataset.vid);
-                const itemId = parseInt(btn.dataset.id);
-                if (btn.classList.contains("remove-item")) {
-                    fetch("/api/collections/" + itemId + "/items", {
-                        method: "DELETE",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ video_id: vid }),
-                    }).then(function (r) {
-                        if (r.ok) loadTagsAndCollections();
-                    }).catch(function () {});
-                    return;
-                }
-                // Reorder: read current order, toggle position of the video
-                const ids = Array.from(ol.querySelectorAll(".collection-item")).map(function (li) {
-                    return parseInt(li.dataset.vid);
-                });
-                const i = ids.indexOf(vid);
-                const j = btn.classList.contains("move-up") ? i - 1 : i + 1;
-                if (j < 0 || j >= ids.length) return;
-                const newOrder = ids.slice();
-                newOrder.splice(i, 1);
-                newOrder.splice(j, 0, vid);
-                fetch("/api/collections/" + itemId + "/reorder", {
-                    method: "POST",
+    el.querySelectorAll(".tag-action-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+            const id = parseInt(btn.dataset.id);
+            const folder = foldersData.find(function (f) { return f.id === id; });
+            const action = btn.dataset.action;
+            if (action === "rename") {
+                const newName = prompt("Rename folder '" + (folder ? folder.name : id) + "' to:", folder ? folder.name : "");
+                if (newName === null) return;
+                const trimmed = newName.trim();
+                if (!trimmed || trimmed === (folder ? folder.name : "")) return;
+                fetch("/api/folders/" + id, {
+                    method: "PUT",
                     headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ ordered_ids: newOrder }),
+                    body: JSON.stringify({ name: trimmed }),
                 }).then(function (r) {
-                    if (r.ok) loadTagsAndCollections();
+                    if (r.ok) loadFolders();
                 }).catch(function () {});
-            });
+            } else if (action === "delete") {
+                if (!confirm("Delete folder '" + (folder ? folder.name : id) + "'? Videos inside become unfiled — they are not deleted.")) return;
+                fetch("/api/folders/" + id, { method: "DELETE" }).then(function (r) {
+                    if (r.ok) {
+                        if (activeFolder === id) activeFolder = null;
+                        loadFolders();
+                        renderLibraryCards();
+                    }
+                }).catch(function () {});
+            }
         });
-    }).catch(function () {
-        const hint = document.querySelector(".collection-items[data-id='" + collectionId + "']");
-        if (hint && hint.previousElementSibling) hint.previousElementSibling.textContent = "Failed to load items";
     });
 }
 
-document.getElementById("collection-create-btn").addEventListener("click", function () {
-    const input = document.getElementById("collection-name");
+// Move a video into a folder (folder_id) or out of any folder (null).
+function moveVideoToFolder(videoId, folderId) {
+    if (!session.authenticated) return;
+    fetch("/api/videos/" + videoId + "/folder", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ folder_id: folderId }),
+    }).then(function (r) {
+        if (!r.ok) return;
+        // Update local state, re-render, refresh folder counts.
+        videos.forEach(function (v) {
+            if (v.id === videoId) v.folder_id = folderId;
+        });
+        applyFilters();
+        loadFolders();
+    }).catch(function () {});
+}
+
+document.getElementById("folder-create-btn").addEventListener("click", function () {
+    const input = document.getElementById("folder-name");
     const name = (input.value || "").trim();
     if (!name || !session.authenticated) return;
-    fetch("/api/collections", {
+    fetch("/api/folders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: name }),
     }).then(function (r) {
         if (r.ok) {
             input.value = "";
-            loadTagsAndCollections();
+            loadFolders();
         }
     }).catch(function () {});
 });
 
-document.getElementById("bulk-collection-btn").addEventListener("click", function () {
+// Create a folder from the current selection and file every selected video
+// into it.
+document.getElementById("bulk-folder-btn").addEventListener("click", function () {
     if (!session.authenticated) return;
     const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
-    const name = prompt("Collection name for selected videos:");
-    if (!name) return;
-    fetch("/api/collections", {
+    const name = prompt("Folder name for selected videos:");
+    if (!name || !name.trim()) return;
+    fetch("/api/folders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: name, video_ids: ids }),
+        body: JSON.stringify({ name: name.trim() }),
     }).then(function (r) {
-        if (r.ok) {
-            selectedIds.clear();
-            updateSelectedCount();
-            loadTagsAndCollections();
-        }
+        return r.json();
+    }).then(function (data) {
+        const fid = data && data.id;
+        if (!fid) return;
+        return ids.reduce(function (chain, vid) {
+            return chain.then(function () {
+                return fetch("/api/videos/" + vid + "/folder", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ folder_id: fid }),
+                });
+            });
+        }, Promise.resolve());
+    }).then(function () {
+        selectedIds.clear();
+        updateSelectedCount();
+        loadFolders();
+        renderLibrary();
     }).catch(function () {});
 });
 
@@ -1821,7 +1873,7 @@ function updateDeleteButtons() {
     const isAdmin = session.authenticated;
     document.getElementById("delete-selected-btn").style.display = isAdmin ? "" : "none";
     document.getElementById("delete-video-btn").style.display = isAdmin ? "" : "none";
-    const bulkBtn = document.getElementById("bulk-collection-btn");
+    const bulkBtn = document.getElementById("bulk-folder-btn");
     if (bulkBtn) {
         bulkBtn.style.display = isAdmin && selectedIds.size > 0 ? "inline-block" : "none";
     }

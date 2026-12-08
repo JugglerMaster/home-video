@@ -49,16 +49,17 @@
                 </label>
             </div>
             <div id="tags-bar" class="tags-bar"></div>
-            <div class="collections-section">
+            <div class="folders-section">
                 <div class="section-head">
-                    <h3>Collections</h3>
-                    <div class="collection-create-row">
-                        <input id="collection-name" type="text" placeholder="New collection name" class="small-input">
-                        <button id="collection-create-btn" class="small-btn" type="button">Create</button>
-                        <button id="bulk-collection-btn" class="small-btn" type="button" style="display:none;" title="Create a collection from selected videos">Create collection from selection (<span id="selected-count-btn">0</span>)</button>
+                    <h3>Folders</h3>
+                    <div class="folder-create-row">
+                        <input id="folder-name" type="text" placeholder="New folder name" class="small-input">
+                        <button id="folder-create-btn" class="small-btn" type="button">Create</button>
+                        <button id="bulk-folder-btn" class="small-btn" type="button" style="display:none;" title="Create a folder and file the selected videos into it">New folder from selection (<span id="selected-count-btn">0</span>)</button>
                     </div>
                 </div>
-                <div id="collections-list"></div>
+                <div id="folders-bar" class="folders-bar"></div>
+                <p class="folders-hint">Drag video cards onto a folder to file them. Drop onto &ldquo;Unfiled&rdquo; to take them out.</p>
             </div>
             <p class="placeholder" id="empty">No videos yet. Add a watch dir in Admin and import a YouTube video.</p>
             <div id="library"></div>

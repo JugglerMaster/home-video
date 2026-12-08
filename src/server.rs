@@ -7,7 +7,7 @@ use axum::{
     },
     middleware::from_extractor_with_state,
     response::Response,
-    routing::{get, post, delete},
+    routing::{get, post, put, delete},
     Router,
 };
 use axum::body::{Body, Bytes};
@@ -832,6 +832,7 @@ async fn list_videos(
                                 "playable": !v.hls_m3u8.is_empty(),
                                 "favorite": v.favorite,
                                 "playback_position": v.playback_position,
+                                "folder_id": v.folder_id,
                             })
                         })
                         .collect();
@@ -1797,29 +1798,19 @@ struct MergeTagRequest {
 }
 
 #[derive(Deserialize)]
-struct CreateCollectionRequest {
-    pub name: String,
-    pub video_ids: Option<Vec<u64>>,
-}
-
-#[derive(Deserialize)]
-struct RenameCollectionRequest {
+struct CreateFolderRequest {
     pub name: String,
 }
 
 #[derive(Deserialize)]
-struct AddCollectionItemRequest {
-    pub video_id: u64,
+struct RenameFolderRequest {
+    pub name: String,
 }
 
 #[derive(Deserialize)]
-struct RemoveCollectionItemRequest {
-    pub video_id: u64,
-}
-
-#[derive(Deserialize)]
-struct ReorderCollectionRequest {
-    pub ordered_ids: Vec<u64>,
+struct SetVideoFolderRequest {
+    /// Target folder id, or null to file the video out (unfiled).
+    pub folder_id: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -2079,7 +2070,7 @@ async fn remove_playlist_item(
 }
 
 // ---------------------------------------------------------------------------
-// Tags + Collections (management)
+// Tags + Folders (management)
 // ---------------------------------------------------------------------------
 
 /// GET /api/tags → list of tags with counts.
@@ -2185,12 +2176,12 @@ async fn delete_tag(
     }
 }
 
-/// GET /api/collections → all collections (list).
-async fn list_collections(State(state): State<AppState>) -> Response {
+/// GET /api/folders → all folders (list, with video counts).
+async fn list_folders(State(state): State<AppState>) -> Response {
     let db_guard = state.db.lock().unwrap();
     match db_guard.as_ref() {
-        Some(db) => match db.list_collections() {
-            Ok(collections) => json_response(StatusCode::OK, json!(collections)),
+        Some(db) => match db.list_folders() {
+            Ok(folders) => json_response(StatusCode::OK, json!(folders)),
             Err(e) => json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({"error": e.to_string()}),
@@ -2203,8 +2194,8 @@ async fn list_collections(State(state): State<AppState>) -> Response {
     }
 }
 
-/// POST /api/collections → create a collection (optionally with items).
-async fn create_collection_post(
+/// POST /api/folders → create a folder.
+async fn create_folder_post(
     State(state): State<AppState>,
     req: Request<Body>,
 ) -> Response {
@@ -2213,13 +2204,17 @@ async fn create_collection_post(
     }
     let body_bytes = collect_body(req).await;
     let body_str = String::from_utf8_lossy(&body_bytes);
-    let body: CreateCollectionRequest = match serde_json::from_str(&body_str) {
+    let body: CreateFolderRequest = match serde_json::from_str(&body_str) {
         Ok(b) => b,
         Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
     };
+    let name = body.name.trim();
+    if name.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, json!({"error": "name must not be empty"}));
+    }
     let db_guard = state.db.lock().unwrap();
     match db_guard.as_ref() {
-        Some(db) => match db.create_collection(&body.name, body.video_ids) {
+        Some(db) => match db.create_folder(name) {
             Ok(id) => json_response(StatusCode::CREATED, json!({"id": id})),
             Err(e) => json_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2233,18 +2228,90 @@ async fn create_collection_post(
     }
 }
 
-/// GET /api/collections/:id → collection detail with its videos (in position order).
-async fn get_collection_detail(
+/// PUT /api/folders/:id → rename a folder.
+async fn rename_folder_post(
     State(state): State<AppState>,
     PathExtract(id): PathExtract<u64>,
+    req: Request<Body>,
 ) -> Response {
+    if !is_authenticated(&state, &req) {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
+    }
+    let body_bytes = collect_body(req).await;
+    let body_str = String::from_utf8_lossy(&body_bytes);
+    let body: RenameFolderRequest = match serde_json::from_str(&body_str) {
+        Ok(b) => b,
+        Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+    };
+    let name = body.name.trim();
+    if name.is_empty() {
+        return json_response(StatusCode::BAD_REQUEST, json!({"error": "name must not be empty"}));
+    }
+    let db_guard = state.db.lock().unwrap();
+    match db_guard.as_ref() {
+        Some(db) => match db.rename_folder(id, name) {
+            Ok(()) => json_response(StatusCode::OK, json!({"ok": true})),
+            Err(e) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": e.to_string()}),
+            ),
+        },
+        None => json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": "not configured"}),
+        ),
+    }
+}
+
+/// DELETE /api/folders/:id → delete a folder. Videos inside it become
+/// unfiled; the videos themselves are kept.
+async fn delete_folder_post(
+    State(state): State<AppState>,
+    PathExtract(id): PathExtract<u64>,
+    req: Request<Body>,
+) -> Response {
+    if !is_authenticated(&state, &req) {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
+    }
+    let db_guard = state.db.lock().unwrap();
+    match db_guard.as_ref() {
+        Some(db) => match db.delete_folder(id) {
+            Ok(()) => json_response(StatusCode::OK, json!({"ok": true})),
+            Err(e) => json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": e.to_string()}),
+            ),
+        },
+        None => json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": "not configured"}),
+        ),
+    }
+}
+
+/// POST /api/videos/:id/folder → file a video into a folder, or out of any
+/// folder (unfiled) when the body carries `"folder_id": null`.
+async fn set_video_folder_post(
+    State(state): State<AppState>,
+    PathExtract(id): PathExtract<u64>,
+    req: Request<Body>,
+) -> Response {
+    if !is_authenticated(&state, &req) {
+        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
+    }
+    let body_bytes = collect_body(req).await;
+    let body_str = String::from_utf8_lossy(&body_bytes);
+    let body: SetVideoFolderRequest = match serde_json::from_str(&body_str) {
+        Ok(b) => b,
+        Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
+    };
     let db_guard = state.db.lock().unwrap();
     match db_guard.as_ref() {
         Some(db) => {
-            let collection = match db.get_collection(id) {
-                Ok(Some(c)) => c,
+            // Validate the video exists, and that a target folder exists.
+            match db.get_video_by_id(id) {
                 Ok(None) => {
-                    return json_response(StatusCode::NOT_FOUND, json!({"error": "not found"}));
+                    return json_response(StatusCode::NOT_FOUND, json!({"error": "video not found"}));
                 }
                 Err(e) => {
                     return json_response(
@@ -2252,193 +2319,30 @@ async fn get_collection_detail(
                         json!({"error": e.to_string()}),
                     );
                 }
-            };
-            let items = match db.get_collection_videos(id) {
-                Ok(v) => v,
-                Err(e) => {
-                    return json_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        json!({"error": e.to_string()}),
-                    );
+                Ok(Some(_)) => {}
+            }
+            if let Some(fid) = body.folder_id {
+                match db.get_folder(fid) {
+                    Ok(None) => {
+                        return json_response(StatusCode::NOT_FOUND, json!({"error": "folder not found"}));
+                    }
+                    Err(e) => {
+                        return json_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"error": e.to_string()}),
+                        );
+                    }
+                    Ok(Some(_)) => {}
                 }
-            };
-            let json_videos: Vec<serde_json::Value> = items
-                .iter()
-                .map(|v| {
-                    serde_json::json!({
-                        "video_id": v.id,
-                        "title": v.title,
-                        "duration": v.duration,
-                        "resolution": v.resolution,
-                        "codec": v.codec,
-                        "thumbnail": format!("/thumbnail/{}.jpg", v.id),
-                        "m3u8": if !v.hls_m3u8.is_empty() {
-                            format!("/stream/{}", v.hls_m3u8)
-                        } else { String::new() },
-                        "playable": !v.hls_m3u8.is_empty(),
-                    })
-                })
-                .collect();
-            json_response(
-                StatusCode::OK,
-                json!({
-                    "id": collection.id,
-                    "name": collection.name,
-                    "count": collection.count,
-                    "created_at": collection.created_at,
-                    "items": json_videos,
-                }),
-            )
+            }
+            match db.set_video_folder(id, body.folder_id) {
+                Ok(()) => json_response(StatusCode::OK, json!({"ok": true})),
+                Err(e) => json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": e.to_string()}),
+                ),
+            }
         }
-        None => json_response(
-            StatusCode::FORBIDDEN,
-            json!({"error": "not configured"}),
-        ),
-    }
-}
-
-/// PUT /api/collections/:id → rename a collection.
-async fn rename_collection_post(
-    State(state): State<AppState>,
-    PathExtract(id): PathExtract<u64>,
-    req: Request<Body>,
-) -> Response {
-    if !is_authenticated(&state, &req) {
-        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
-    }
-    let body_bytes = collect_body(req).await;
-    let body_str = String::from_utf8_lossy(&body_bytes);
-    let body: RenameCollectionRequest = match serde_json::from_str(&body_str) {
-        Ok(b) => b,
-        Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
-    };
-    let db_guard = state.db.lock().unwrap();
-    match db_guard.as_ref() {
-        Some(db) => match db.rename_collection(id, &body.name) {
-            Ok(()) => json_response(StatusCode::OK, json!({"ok": true})),
-            Err(e) => json_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({"error": e.to_string()}),
-            ),
-        },
-        None => json_response(
-            StatusCode::FORBIDDEN,
-            json!({"error": "not configured"}),
-        ),
-    }
-}
-
-/// DELETE /api/collections/:id → delete a collection.
-async fn delete_collection_post(
-    State(state): State<AppState>,
-    PathExtract(id): PathExtract<u64>,
-    req: Request<Body>,
-) -> Response {
-    if !is_authenticated(&state, &req) {
-        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
-    }
-    let db_guard = state.db.lock().unwrap();
-    match db_guard.as_ref() {
-        Some(db) => match db.delete_collection(id) {
-            Ok(()) => json_response(StatusCode::OK, json!({"ok": true})),
-            Err(e) => json_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({"error": e.to_string()}),
-            ),
-        },
-        None => json_response(
-            StatusCode::FORBIDDEN,
-            json!({"error": "not configured"}),
-        ),
-    }
-}
-
-/// POST /api/collections/:id/items → add a video to a collection.
-async fn add_collection_item(
-    State(state): State<AppState>,
-    PathExtract(id): PathExtract<u64>,
-    req: Request<Body>,
-) -> Response {
-    if !is_authenticated(&state, &req) {
-        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
-    }
-    let body_bytes = collect_body(req).await;
-    let body_str = String::from_utf8_lossy(&body_bytes);
-    let body: AddCollectionItemRequest = match serde_json::from_str(&body_str) {
-        Ok(b) => b,
-        Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
-    };
-    let db_guard = state.db.lock().unwrap();
-    match db_guard.as_ref() {
-        Some(db) => match db.add_collection_item(id, body.video_id) {
-            Ok(()) => json_response(StatusCode::OK, json!({})),
-            Err(e) => json_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({"error": e.to_string()}),
-            ),
-        },
-        None => json_response(
-            StatusCode::FORBIDDEN,
-            json!({"error": "not configured"}),
-        ),
-    }
-}
-
-/// DELETE /api/collections/:id/items → remove a video from a collection.
-async fn remove_collection_item(
-    State(state): State<AppState>,
-    PathExtract(id): PathExtract<u64>,
-    req: Request<Body>,
-) -> Response {
-    if !is_authenticated(&state, &req) {
-        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
-    }
-    let body_bytes = collect_body(req).await;
-    let body_str = String::from_utf8_lossy(&body_bytes);
-    let body: RemoveCollectionItemRequest = match serde_json::from_str(&body_str) {
-        Ok(b) => b,
-        Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
-    };
-    let db_guard = state.db.lock().unwrap();
-    match db_guard.as_ref() {
-        Some(db) => match db.remove_collection_item(id, body.video_id) {
-            Ok(()) => json_response(StatusCode::OK, json!({})),
-            Err(e) => json_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({"error": e.to_string()}),
-            ),
-        },
-        None => json_response(
-            StatusCode::FORBIDDEN,
-            json!({"error": "not configured"}),
-        ),
-    }
-}
-
-/// POST /api/collections/:id/reorder → reorder a collection (ordered_ids array).
-async fn reorder_collection_post(
-    State(state): State<AppState>,
-    PathExtract(id): PathExtract<u64>,
-    req: Request<Body>,
-) -> Response {
-    if !is_authenticated(&state, &req) {
-        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
-    }
-    let body_bytes = collect_body(req).await;
-    let body_str = String::from_utf8_lossy(&body_bytes);
-    let body: ReorderCollectionRequest = match serde_json::from_str(&body_str) {
-        Ok(b) => b,
-        Err(e) => return json_response(StatusCode::BAD_REQUEST, json!({"error": e.to_string()})),
-    };
-    let db_guard = state.db.lock().unwrap();
-    match db_guard.as_ref() {
-        Some(db) => match db.reorder_collection(id, body.ordered_ids) {
-            Ok(()) => json_response(StatusCode::OK, json!({})),
-            Err(e) => json_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({"error": e.to_string()}),
-            ),
-        },
         None => json_response(
             StatusCode::FORBIDDEN,
             json!({"error": "not configured"}),
@@ -3506,18 +3410,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/tags/rename", post(rename_tag_post))
         .route("/api/tags/merge", post(merge_tag_post))
         .route("/api/tags/:name", delete(delete_tag))
-        .route("/api/collections", get(list_collections).post(create_collection_post))
+        .route("/api/folders", get(list_folders).post(create_folder_post))
         .route(
-            "/api/collections/:id",
-            get(get_collection_detail)
-                .put(rename_collection_post)
-                .delete(delete_collection_post),
+            "/api/folders/:id",
+            put(rename_folder_post).delete(delete_folder_post),
         )
-        .route(
-            "/api/collections/:id/items",
-            post(add_collection_item).delete(remove_collection_item),
-        )
-        .route("/api/collections/:id/reorder", post(reorder_collection_post))
+        .route("/api/videos/:id/folder", post(set_video_folder_post))
         .route("/api/queue", get(list_queue).post(add_to_queue))
         .route("/api/queue/jobs", get(list_import_jobs))
         .route("/api/queue/jobs/:id/retry", post(retry_import_job))
@@ -3791,6 +3689,7 @@ mod tests {
             playback_position: 0.0,
             favorite: false,
             audio_path: audio_path.clone(),
+            folder_id: None,
         };
         let id = db.insert_video(&video).unwrap();
         let data_dir_str = data_dir.to_string_lossy().to_string();
@@ -4103,6 +4002,7 @@ mod tests {
                 playback_position: 0.0,
                 favorite,
                 audio_path: String::new(),
+                folder_id: None,
             }
         };
         let current_video = make(1, "music,rock", "current", false);
@@ -4285,6 +4185,7 @@ mod tests {
             playback_position: 0.0,
             favorite: false,
             audio_path: String::new(),
+            folder_id: None,
         };
         let id = db.insert_video(&video).unwrap();
 
@@ -4401,6 +4302,7 @@ mod tests {
             playback_position: 0.0,
             favorite: false,
             audio_path: String::new(),
+            folder_id: None,
         }
     }
 
@@ -4646,6 +4548,100 @@ mod tests {
         let id = insert_sample(&state, "Alpha", "fp-a").await;
         let resp = delete_call(&state, id, "").await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    // Folders (library organization)
+    // ────────────────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn folder_api_crud_and_video_move() {
+        let (state, _dir) = authed_db_state();
+        let v1 = insert_sample(&state, "One", "fp-a").await;
+        let v2 = insert_sample(&state, "Two", "fp-b").await;
+
+        // Create a folder.
+        let resp = call_api(&state, "POST", "/api/folders", r#"{"name": "Kids"}"#, "session=tok").await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let fid = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+
+        // File both videos into it.
+        for vid in [v1, v2] {
+            let resp = call_api(
+                &state,
+                "POST",
+                &format!("/api/videos/{vid}/folder"),
+                &format!(r#"{{"folder_id": {fid}}}"#),
+                "session=tok",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        // List shows the folder with the right count; videos report folder_id.
+        let resp = call_api(&state, "GET", "/api/folders", "", "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let folders = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0]["name"], serde_json::json!("Kids"));
+        assert_eq!(folders[0]["count"], serde_json::json!(2));
+
+        let resp = call_api(&state, "GET", "/api/videos", "", "").await;
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let vids = serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).unwrap();
+        assert!(vids.iter().all(|v| v["folder_id"] == serde_json::json!(fid)));
+
+        // Rename.
+        let resp = call_api(&state, "PUT", &format!("/api/folders/{fid}"), r#"{"name": "Kids & Family"}"#, "session=tok").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Unfile one video.
+        let resp = call_api(&state, "POST", &format!("/api/videos/{v2}/folder"), r#"{"folder_id": null}"#, "session=tok").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Delete the folder — remaining video becomes unfiled, not deleted.
+        let resp = call_api(&state, "DELETE", &format!("/api/folders/{fid}"), "", "session=tok").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let row = state.db.lock().unwrap().as_ref().unwrap().get_video_by_id(v1).unwrap().unwrap();
+        assert_eq!(row.folder_id, None);
+        assert_eq!(row.title, "One");
+    }
+
+    #[tokio::test]
+    async fn folder_api_requires_auth_and_rejects_empty_name() {
+        let (state, _dir) = authed_db_state();
+
+        // No session -> 401 on every mutating endpoint.
+        let resp = call_api(&state, "POST", "/api/folders", r#"{"name": "X"}"#, "").await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let resp = call_api(&state, "PUT", "/api/folders/1", r#"{"name": "X"}"#, "").await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let resp = call_api(&state, "DELETE", "/api/folders/1", "", "").await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let resp = call_api(&state, "POST", "/api/videos/1/folder", r#"{"folder_id": null}"#, "").await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Empty name -> 400.
+        let resp = call_api(&state, "POST", "/api/folders", r#"{"name": "   "}"#, "session=tok").await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn set_video_folder_validates_video_and_folder() {
+        let (state, _dir) = authed_db_state();
+        let vid = insert_sample(&state, "Alpha", "fp-a").await;
+
+        // Unknown video -> 404.
+        let resp = call_api(&state, "POST", "/api/videos/9999/folder", r#"{"folder_id": null}"#, "session=tok").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Known video, unknown folder -> 404.
+        let resp = call_api(&state, "POST", &format!("/api/videos/{vid}/folder"), r#"{"folder_id": 9999}"#, "session=tok").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     // ────────────────────────────────────────────────────────────────────────
