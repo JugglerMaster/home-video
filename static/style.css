@@ -804,13 +804,15 @@ footer {
 .section-head h3 { margin: 0; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
 #bulk-folder-btn { font-size: 0.78rem; }
 
-/* Folder breadcrumb navigation: Library › Parent › Current. */
+/* Folder breadcrumb navigation: Library › Parent › Current. The whole bar is
+   also the drop zone for un-filing videos, so it gets comfortable padding. */
 .folder-breadcrumb {
     display: flex;
     flex-wrap: wrap;
     gap: 0.15rem;
     align-items: center;
     margin: 0.5rem 0 0.25rem;
+    padding: 0.35rem 0;
 }
 .crumb {
     background: transparent;

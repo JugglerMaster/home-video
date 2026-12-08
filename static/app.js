@@ -997,19 +997,22 @@ function renderBreadcrumb() {
     });
 
     if (!session.authenticated) return;
-    // Dropping a video on "Library" takes it out of any folder.
+    // Dropping a video on the breadcrumb bar takes it out of any folder. The
+    // whole bar is the drop target (not just the small "Library" button) so
+    // the drag has a comfortable zone to land in.
     const rootCrumb = el.querySelector(".crumb[data-folder='']");
-    rootCrumb.addEventListener("dragover", function (e) {
+    el.addEventListener("dragover", function (e) {
         e.preventDefault();
         e.dataTransfer.dropEffect = "move";
-        rootCrumb.classList.add("drop-target");
+        if (rootCrumb) rootCrumb.classList.add("drop-target");
     });
-    rootCrumb.addEventListener("dragleave", function () {
-        rootCrumb.classList.remove("drop-target");
+    el.addEventListener("dragleave", function (e) {
+        if (e.relatedTarget && el.contains(e.relatedTarget)) return;
+        if (rootCrumb) rootCrumb.classList.remove("drop-target");
     });
-    rootCrumb.addEventListener("drop", function (e) {
+    el.addEventListener("drop", function (e) {
         e.preventDefault();
-        rootCrumb.classList.remove("drop-target");
+        if (rootCrumb) rootCrumb.classList.remove("drop-target");
         const videoId = parseInt(e.dataTransfer.getData("text/plain"));
         if (!videoId) return;
         moveVideoToFolder(videoId, null);
