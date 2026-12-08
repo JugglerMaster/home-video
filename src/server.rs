@@ -1748,12 +1748,14 @@ async fn import_post(State(state): State<AppState>, req: Request<Body>) -> Respo
         Ok(import::ImportOutcome::Preview {
             playlist_title,
             count,
+            video_title,
         }) => json_response(
             StatusCode::CONFLICT,
             json!({
                 "needs_confirmation": true,
                 "playlist_title": playlist_title,
                 "count": count,
+                "video_title": video_title,
             }),
         ),
         Ok(import::ImportOutcome::Queued(result)) => json_response(

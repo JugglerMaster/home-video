@@ -51,6 +51,39 @@ pub fn url_query_param(url: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Does this import need the confirmation preview before anything is queued?
+/// Every playlist URL does — including a share link that points at one video
+/// inside a playlist (`?v=X&list=Y&index=N`), where the user may have meant
+/// the whole playlist. Only a bare (non-playlist) video URL skips the gate.
+fn needs_playlist_confirmation(url: &str, mode: Option<&str>) -> bool {
+    url.contains("list=") && mode.is_none()
+}
+
+/// Which playlist entries a dump should cover, given the confirmed mode.
+/// - `Some("first")` → keep the URL's index filter, so an indexed share link
+///   imports just the video it points at.
+/// - anything else → no index filter: "whole" must not be silently narrowed
+///   to one video by an `index=` in the URL.
+fn dump_playlist_items(url: &str, mode: Option<&str>) -> Option<String> {
+    if mode == Some("first") {
+        url_query_param(url, "index")
+    } else {
+        None
+    }
+}
+
+/// Title of the specific video a `?v=X&list=Y` share link points at, found by
+/// matching the `v=` id against the dumped entries. Used to offer a
+/// "just this video" option in the confirmation modal.
+fn pointed_video_title(url: &str, entries: &[VideoEntry]) -> Option<String> {
+    let vid = url_query_param(url, "v")?;
+    let target = format!("https://www.youtube.com/watch?v={vid}");
+    entries
+        .iter()
+        .find(|e| e.url == target)
+        .map(|e| e.title.clone())
+}
+
 /// Returns one JSON object per video (yt-dlp --dump-json emits one JSON object
 /// per line). `playlist_items` restricts the output to a single playlist
 /// index — so a URL like `?v=X&list=Y&index=1` yields one entry.
@@ -259,18 +292,25 @@ struct VideoEntry {
 /// or the spawned background job.
 pub enum ImportOutcome {
     /// Playlist URL detected but the user has not confirmed — return count + title.
-    Preview { playlist_title: Option<String>, count: usize },
+    Preview {
+        playlist_title: Option<String>,
+        count: usize,
+        /// Title of the specific video the URL points at (for `?v=X&list=Y`
+        /// share links) — lets the confirmation modal offer "just this video".
+        video_title: Option<String>,
+    },
     /// Jobs were created and are running in the background.
     Queued(ImportResult),
 }
 
 /// Import a YouTube URL (single video or playlist). Spawns a background task
 /// and returns the job ids immediately.
-/// `mode` controls how a playlist is imported:
+/// `mode` controls how a playlist URL is imported:
 /// - `None` → preview first (409); nothing is queued yet
-/// - `Some("first")` → queue only the first entry
-/// - `Some("whole")` → queue all entries (no confirmation required)
-/// - anything else → queue all entries (no confirmation required)
+/// - `Some("first")` → queue only the video the URL points at (the indexed
+///   video for `?v=X&list=Y&index=N`, else the playlist's first entry)
+/// - `Some("whole")` → queue every entry of the playlist (no confirmation)
+/// - anything else → same as "whole"
 pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<ImportOutcome> {
     // Ensure the download dir exists.
     let youtube_download_dir = {
@@ -284,12 +324,13 @@ pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<I
     std::fs::create_dir_all(&download_root).context("create youtube_download_dir")?;
 
     // Metadata: determines playlist-ness, per-video title, per-video URL.
-    // A URL like `?v=ID&list=PL&index=1` is a single video from a playlist —
-    // we import that one video (yt-dlp's --playlist-items 1 filters the dump
-    // to a single entry). A plain playlist URL dumps every entry.
-    let index = url_query_param(url, "index");
+    // The dump scope depends on the confirmed mode: "first" keeps the URL's
+    // index filter (so an indexed share link resolves to the video it points
+    // at), while preview and "whole" dump every entry unfiltered — an
+    // `index=` in the URL must never silently narrow a whole-playlist import.
     let is_playlist = url.contains("list=");
-    let metadata = yt_dump_json(url, index.as_deref()).await?;
+    let playlist_items = dump_playlist_items(url, mode);
+    let metadata = yt_dump_json(url, playlist_items.as_deref()).await?;
 
     let playlist_title = if is_playlist {
         metadata
@@ -327,18 +368,22 @@ pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<I
         return Err(anyhow::anyhow!("yt-dlp returned no videos"));
     }
 
-    // Preview gate: a plain playlist URL (not a single-video-from-playlist URL)
-    // requires explicit confirmation — the user shouldn't be queued into dozens
-    // of downloads without seeing the count.
-    if is_playlist && !index.is_some() && mode.is_none() {
+    // Preview gate: every playlist URL requires explicit confirmation — the
+    // user shouldn't be queued into dozens of downloads without seeing the
+    // count. This includes share links that point at one video inside a
+    // playlist (`?v=X&list=Y&index=N`): the user may have meant the whole
+    // playlist, so we ask instead of silently importing a single video.
+    if needs_playlist_confirmation(url, mode) {
         return Ok(ImportOutcome::Preview {
             playlist_title: playlist_title.clone(),
             count: entries.len(),
+            video_title: pointed_video_title(url, &entries),
         });
     }
 
-    // First-video-only: queue just the first entry (e.g. a radio link or a
-    // single-video-from-playlist share target).
+    // First-video-only: queue just the entry the URL points at — the indexed
+    // video for a share link (the dump above was already index-filtered), else
+    // the playlist's first entry (e.g. a radio link).
     if mode == Some("first") {
         let first = entries.first().cloned().unwrap();
         entries = vec![first];
@@ -389,7 +434,11 @@ pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<I
     let download_dir_bg = subdir.clone();
     let entries_bg = entries.clone();
     let job_ids_bg = job_ids.clone();
-    let playlist_bg = is_playlist;
+    // Only auto-create a playlist when the whole playlist was imported — a
+    // "just this video" choice must not spawn a one-video playlist (the old
+    // indexed-URL bug did exactly that, leaving duplicate "whispers of grace"
+    // playlists with count 1 on the NAS).
+    let playlist_bg = is_playlist && mode != Some("first");
     let playlist_title_bg = playlist_title.clone();
     let url_bg = url.to_string();
 
@@ -870,5 +919,81 @@ mod parse_download_tests {
     #[test]
     fn returns_none_on_garbage() {
         assert_eq!(parse_download_pct("anything without percent"), None);
+    }
+}
+
+#[cfg(test)]
+mod playlist_gate_tests {
+    use super::*;
+
+    const INDEXED_SHARE_URL: &str =
+        "https://www.youtube.com/watch?v=WIF0y_71o-o&list=PLKq2KzZdPpL9QRv0td9lQxbL2gt4XxuPU&index=43";
+
+    #[test]
+    fn url_query_param_extracts_values() {
+        assert_eq!(url_query_param(INDEXED_SHARE_URL, "v").as_deref(), Some("WIF0y_71o-o"));
+        assert_eq!(url_query_param(INDEXED_SHARE_URL, "index").as_deref(), Some("43"));
+        assert_eq!(url_query_param(INDEXED_SHARE_URL, "missing"), None);
+        assert_eq!(url_query_param("https://youtu.be/x", "list"), None);
+    }
+
+    #[test]
+    fn indexed_playlist_url_needs_confirmation() {
+        // The bug: `?v=X&list=Y&index=N` used to skip the confirmation gate
+        // and silently import one video.
+        assert!(needs_playlist_confirmation(INDEXED_SHARE_URL, None));
+        // Once a mode is chosen, no further confirmation.
+        assert!(!needs_playlist_confirmation(INDEXED_SHARE_URL, Some("whole")));
+        assert!(!needs_playlist_confirmation(INDEXED_SHARE_URL, Some("first")));
+        // Plain playlist URL still needs the gate.
+        assert!(needs_playlist_confirmation("https://www.youtube.com/playlist?list=PL", None));
+        // Plain video URL never needs the gate.
+        assert!(!needs_playlist_confirmation("https://www.youtube.com/watch?v=X", None));
+    }
+
+    #[test]
+    fn dump_scope_depends_on_mode() {
+        // Preview and "whole": unfiltered — an index= in the URL must not
+        // silently narrow a whole-playlist import to one video.
+        assert_eq!(dump_playlist_items(INDEXED_SHARE_URL, None), None);
+        assert_eq!(dump_playlist_items(INDEXED_SHARE_URL, Some("whole")), None);
+        // "first": keep the index filter so the URL resolves to its video.
+        assert_eq!(
+            dump_playlist_items(INDEXED_SHARE_URL, Some("first")).as_deref(),
+            Some("43")
+        );
+        // "first" without an index: unfiltered (the caller takes entry 0).
+        assert_eq!(
+            dump_playlist_items("https://www.youtube.com/playlist?list=PL", Some("first")),
+            None
+        );
+    }
+
+    #[test]
+    fn pointed_video_title_matches_v_param() {
+        let entries = vec![
+            VideoEntry {
+                url: "https://www.youtube.com/watch?v=aaa".to_string(),
+                title: "First".to_string(),
+            },
+            VideoEntry {
+                url: "https://www.youtube.com/watch?v=WIF0y_71o-o".to_string(),
+                title: "Target".to_string(),
+            },
+        ];
+        assert_eq!(
+            pointed_video_title(INDEXED_SHARE_URL, &entries).as_deref(),
+            Some("Target")
+        );
+        // No v= param (pure playlist URL) → no pointed video.
+        assert_eq!(
+            pointed_video_title("https://www.youtube.com/playlist?list=PL", &entries),
+            None
+        );
+        // v= that isn't among the dumped entries → None.
+        assert_eq!(
+            pointed_video_title("https://www.youtube.com/watch?v=zzz&list=PL", &entries),
+            None
+        );
     }
 }

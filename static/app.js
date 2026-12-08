@@ -1944,9 +1944,11 @@ function init() {
         });
     });
     // Playlist URL needs an explicit import mode — "whole" queues every
-    // video, "first" queues only the first video, and "cancel" queues nothing.
-    // The server returns 409 when called without a mode; the modal below lets
-    // the user pick one, then we POST the URL with the chosen mode.
+    // video, "first" queues only the video the URL points at (the indexed
+    // video for a `?v=X&list=Y&index=N` share link, else the playlist's first
+    // video), and "cancel" queues nothing. The server returns 409 when called
+    // without a mode (any URL with list=); the modal below lets the user pick
+    // one, then we POST the URL with the chosen mode.
     function queueImport(url, mode, btn, msgEl) {
         btn.textContent = "Importing\u2026";
         btn.disabled = true;
@@ -1964,7 +1966,8 @@ function init() {
                 return r.json().then(function (j) {
                     const title = (j.playlist_title || "this playlist").trim();
                     const count = (j.count || 0);
-                    return openImportPlaylistModal(title, count).then(function (mode2) {
+                    const videoTitle = (j.video_title || "").trim();
+                    return openImportPlaylistModal(title, count, videoTitle).then(function (mode2) {
                         if (mode2 === "cancel") {
                             throw new Error("Cancelled.");
                         }
@@ -2000,7 +2003,7 @@ function init() {
         });
     }
 
-    function openImportPlaylistModal(title, count) {
+    function openImportPlaylistModal(title, count, videoTitle) {
         return new Promise(function (resolve) {
             const modal = document.getElementById("import-modal");
             const body = document.getElementById("import-modal-body");
@@ -2010,8 +2013,18 @@ function init() {
             modal.style.display = "flex";
             document.getElementById("import-modal-title").textContent =
                 "Import \u201c" + title + "\u201d?";
-            body.textContent =
-                count + " videos in this playlist. Choose how to import — downloads and conversion run in the background.";
+            if (videoTitle) {
+                // Share link pointing at one video inside the playlist — name
+                // that video and make "just this one" an explicit choice.
+                body.textContent =
+                    "This link points at \u201c" + videoTitle + "\u201d inside this " +
+                    count + "-video playlist. Choose how to import — downloads and conversion run in the background.";
+                firstBtn.textContent = "Just this video";
+            } else {
+                body.textContent =
+                    count + " videos in this playlist. Choose how to import — downloads and conversion run in the background.";
+                firstBtn.textContent = "Import only first video";
+            }
             function close(mode) {
                 modal.style.display = "none";
                 wholeBtn.onclick = null;
