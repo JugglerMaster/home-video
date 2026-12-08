@@ -2942,6 +2942,22 @@ async fn list_notifications(State(state): State<AppState>, _req: Request<Body>) 
         .filter(|j| j.status == queue::JobStatus::Downloading || j.status == queue::JobStatus::Converting)
         .collect();
 
+    // Active remote conversion jobs keyed by video_id. Jobs deferred to
+    // remote report worker progress only in `conversion_jobs`; the in-memory
+    // queue entry's own pct/text stays stale, so overlay it here.
+    let remote_by_video: std::collections::HashMap<u64, crate::db::RemoteConversionJob> = {
+        let db_guard = state.db.lock().unwrap();
+        match &*db_guard {
+            Some(db) => db
+                .list_conversion_jobs()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|j| (j.video_id, j))
+                .collect(),
+            None => std::collections::HashMap::new(),
+        }
+    };
+
     let notifications: Vec<serde_json::Value> = {
         let db_guard = state.db.lock().unwrap();
         match &*db_guard {
@@ -2956,10 +2972,10 @@ async fn list_notifications(State(state): State<AppState>, _req: Request<Body>) 
                         !done_dismissal
                     })
                     .map(|r| {
-                        // Compute the remote flag from the already-held db —
-                        // re-locking state.db here deadlocks the runtime.
+                        // Compute the remote flag from the map built above —
+                        // avoids re-locking state.db per row.
                         let remote = r.video_id
-                            .map(|vid| db.get_active_conversion_job(vid).is_some())
+                            .map(|vid| remote_by_video.contains_key(&vid))
                             .unwrap_or(false);
                         json!({
                             "id": r.id,
@@ -2996,6 +3012,16 @@ async fn list_notifications(State(state): State<AppState>, _req: Request<Body>) 
             let video_id = j.video_id;
             let source_exists = j.source_path.as_ref().map(|p| p.exists()).unwrap_or(false);
             let status = (*j).status.label().to_string();
+            // For jobs deferred to remote, surface the worker's progress and
+            // flag the row as remote (the in-memory entry's own progress is
+            // stale until /complete finishes the job).
+            let remote_job = video_id.and_then(|vid| remote_by_video.get(&vid));
+            let progress_text = remote_job
+                .and_then(|rj| rj.progress_text.clone())
+                .or_else(|| j.progress_text.clone());
+            let progress_pct = remote_job
+                .and_then(|rj| rj.progress_pct)
+                .or(j.progress_pct);
             json!({
                 "id": j.id,
                 "video_id": video_id,
@@ -3003,10 +3029,10 @@ async fn list_notifications(State(state): State<AppState>, _req: Request<Body>) 
                 "url": j.url,
                 "source_exists": source_exists,
                 "status": status,
-                "progress_text": j.progress_text,
-                "progress_pct": j.progress_pct,
+                "progress_text": progress_text,
+                "progress_pct": progress_pct,
                 "error": j.error,
-                "remote": video_remote(&state, video_id),
+                "remote": remote_job.is_some(),
                 "created_at": j.created_at,
                 "updated_at": j.updated_at,
             })
@@ -4650,6 +4676,58 @@ mod tests {
         let (state, _video_id, _dir) = remote_state(PathBuf::from("/tmp/hv-remote-claim-wrong"));
         let resp = remote_json(&state, "POST", "/api/remote/jobs/claim", r#"{"worker_id":"w1"}"#, &[("authorization", "Bearer wrong-token")]).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn notifications_overlay_remote_progress() {
+        // A queue job deferred to a remote worker must surface the worker's
+        // progress (and the remote badge) in /api/notifications, even though
+        // the in-memory job's own progress fields stay stale until /complete.
+        let (state, video_id, _dir) = remote_state(PathBuf::from("/tmp/hv-remote-notif-overlay"));
+
+        // In-memory queue job, deferred to remote: Converting with no local
+        // progress — this is the state a deferred job is left in.
+        let job_id = {
+            let mut q = state.queue.lock().unwrap();
+            q.add(queue::Job {
+                id: 0,
+                title: "Remote Alpha".to_string(),
+                url: "https://example.invalid/watch".to_string(),
+                source_path: None,
+                video_id: Some(video_id),
+                status: queue::JobStatus::Converting,
+                progress_text: None,
+                progress_pct: None,
+                subdir: None,
+                error: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+        };
+        assert!(job_id > 0);
+
+        // The helper claims the job and starts posting progress.
+        let job_db_id = state.db.lock().unwrap().as_ref().unwrap()
+            .create_conversion_job(video_id).unwrap().unwrap();
+        let claim_resp = remote_json(&state, "POST", "/api/remote/jobs/claim", r#"{"worker_id":"ollm"}"#, &[("authorization", "Bearer test-remote-token")]).await;
+        assert_eq!(claim_resp.status(), StatusCode::OK);
+        let claim_body: serde_json::Value = serde_json::from_slice(&http_body(claim_resp).await).unwrap();
+        assert_eq!(claim_body["id"], serde_json::Value::from(job_db_id));
+        let lease_token = claim_body["lease_token"].as_str().unwrap().to_string();
+        state.db.lock().unwrap().as_ref().unwrap()
+            .update_conversion_job_progress(job_db_id, &lease_token, Some("56 segments written"), Some(11.5))
+            .unwrap().unwrap();
+
+        // GET /api/notifications — the in-flight entry must carry the remote
+        // progress overlay and the remote badge.
+        let resp = remote_json(&state, "GET", "/api/notifications", "", &[]).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&http_body(resp).await).unwrap();
+        let inflight = body["in_flight"].as_array().unwrap();
+        assert_eq!(inflight.len(), 1);
+        assert_eq!(inflight[0]["remote"], serde_json::Value::Bool(true));
+        assert_eq!(inflight[0]["progress_pct"], serde_json::json!(11.5));
+        assert_eq!(inflight[0]["progress_text"], serde_json::json!("56 segments written"));
     }
 
     #[tokio::test]

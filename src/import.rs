@@ -503,6 +503,13 @@ pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<I
                     // over (it sets video_id, status Done, and removes the
                     // source file).
                     eprintln!("import job {job_id}: deferred to remote worker — video id {}", outcome.video_id);
+                    // Record the video id on the queue job so the UI can join
+                    // it to the remote conversion job (badge + progress overlay).
+                    let vid = outcome.video_id;
+                    let _ = state_bg.queue.lock().unwrap().update(job_id, |j| {
+                        if j.status == JobStatus::Cancelled { return; }
+                        j.video_id = Some(vid);
+                    });
                 }
                 Ok(Some(outcome)) => {
                     if outcome.playable {
@@ -785,6 +792,13 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
         Ok(Some(outcome)) if outcome.deferred => {
             // Remote compute claimed it — leave the job in Converting state.
             eprintln!("retry job {job_id}: deferred to remote worker — video id {}", outcome.video_id);
+            // Record the video id on the queue job so the UI can join it to
+            // the remote conversion job (badge + progress overlay).
+            let vid = outcome.video_id;
+            let _ = state.queue.lock().unwrap().update(job_id, |j| {
+                if j.status == JobStatus::Cancelled { return; }
+                j.video_id = Some(vid);
+            });
         }
         Ok(Some(outcome)) => {
             if outcome.playable {
