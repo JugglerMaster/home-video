@@ -343,6 +343,8 @@ function fitVideo(player) {
 
 function renderLibraryCards() {
     const el = document.getElementById("library");
+    // Folder cards first (file-manager style), then the video cards.
+    const folderCards = AppLogic.childFolders(foldersData, currentFolder).map(folderCardHtml).join("");
     const cards = filteredVideos.map(function (v) {
         const badge = v.m3u8 ? "" : "<div class='card-badge'>Not playable</div>";
         const checked = selectedIds.has(v.id) ? "checked" : "";
@@ -358,28 +360,32 @@ function renderLibraryCards() {
             "<div class='card-sub'>" + formatDuration(v.duration) + " \u00b7 " + esc(v.codec) + "</div>" +
         "</div>";
     }).join("");
-    el.innerHTML = cards;
+    el.innerHTML = folderCards + cards;
     const emptyEl = document.getElementById("empty");
-    if (!filteredVideos || filteredVideos.length === 0) {
-        const isSearching = videos.length > 0;
-        if (activeFolder !== null && isSearching) {
-            emptyEl.textContent = "No videos in this folder.";
+    // The grid counts as non-empty when it holds folder cards too.
+    if ((!filteredVideos || filteredVideos.length === 0) && AppLogic.childFolders(foldersData, currentFolder).length === 0) {
+        const unfiledCount = videos.filter(function (v) { return v.folder_id == null; }).length;
+        if (currentFolder !== null) {
+            emptyEl.textContent = "This folder is empty.";
+        } else if (unfiledCount > 0) {
+            emptyEl.textContent = "No videos match your search.";
+        } else if (videos.length > 0) {
+            emptyEl.textContent = "Everything is filed — open a folder above to browse.";
         } else {
-            emptyEl.textContent = isSearching
-                ? "No videos match your search."
-                : "No videos yet. Add a watch dir in Admin and import a YouTube video.";
+            emptyEl.textContent = "No videos yet. Add a watch dir in Admin and import a YouTube video.";
         }
         emptyEl.style.display = "block";
     } else {
         emptyEl.style.display = "none";
     }
-    el.querySelectorAll(".card").forEach(function (card) {
+    // Video cards only — folder cards have their own click/drop wiring below.
+    el.querySelectorAll(".card:not(.folder-card)").forEach(function (card) {
         card.addEventListener("click", function (e) {
             // Don't trigger navigation when the checkbox or favorite star is clicked.
             if (e.target.classList.contains("card-checkbox") || e.target.classList.contains("fav-star")) return;
             loadVideo(parseInt(card.dataset.id));
         });
-        // Drag a card onto a folder chip to file it.
+        // Drag a card onto a folder card (or the Library crumb) to file it.
         card.addEventListener("dragstart", function (e) {
             e.dataTransfer.setData("text/plain", card.dataset.id);
             e.dataTransfer.effectAllowed = "move";
@@ -404,6 +410,36 @@ function renderLibraryCards() {
             toggleFavorite(id);
         });
     });
+    // Folder cards: click navigates in, drag-and-drop files videos into them,
+    // and admins get rename/delete actions.
+    el.querySelectorAll(".folder-card").forEach(function (card) {
+        card.addEventListener("click", function (e) {
+            if (e.target.closest(".tag-action-btn")) return;
+            navigateToFolder(parseInt(card.dataset.folder));
+        });
+        card.addEventListener("dragover", function (e) {
+            if (!session.authenticated) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "move";
+            card.classList.add("drop-target");
+        });
+        card.addEventListener("dragleave", function () {
+            card.classList.remove("drop-target");
+        });
+        card.addEventListener("drop", function (e) {
+            e.preventDefault();
+            card.classList.remove("drop-target");
+            const videoId = parseInt(e.dataTransfer.getData("text/plain"));
+            if (!videoId) return;
+            moveVideoToFolder(videoId, parseInt(card.dataset.folder));
+        });
+    });
+    el.querySelectorAll(".folder-card .tag-action-btn").forEach(function (btn) {
+        btn.addEventListener("click", function (e) {
+            e.stopPropagation();
+            folderAction(btn.dataset.action, parseInt(btn.dataset.id));
+        });
+    });
     updateSelectedCount();
 }
 
@@ -414,27 +450,26 @@ function toggleFavorite(id) {
     }).catch(function () {});
 }
 
-function applyFilters() {
-    const q = document.getElementById("search-input").value.toLowerCase();
-    const codec = document.getElementById("codec-filter").value.toLowerCase();
-    const favOnly = document.getElementById("fav-filter").checked;
-    filteredVideos = videos.filter((v) =>
-        (v.title.toLowerCase().includes(q) ||
-         v.description.toLowerCase().includes(q) ||
-         v.tags.toLowerCase().includes(q)) &&
-        (codec === "" || v.codec.toLowerCase().includes(codec)) &&
-        (!favOnly || v.favorite) &&
-        folderMatches(v)
-    );
-    renderLibraryCards();
-}
-
-// Does a video pass the active folder filter? activeFolder is null (all),
-// "unfiled" (videos in no folder), or a folder id.
-function folderMatches(v) {
-    if (activeFolder === null) return true;
-    if (activeFolder === "unfiled") return v.folder_id == null;
-    return v.folder_id === activeFolder;
+// One folder card in the library grid — the first video's thumbnail (or a
+// folder glyph), the name, and the direct video count. Admins get rename and
+// delete buttons; the card itself navigates into the folder on click.
+function folderCardHtml(f) {
+    const first = videos.find(function (v) { return v.folder_id === f.id; });
+    const visual = first && first.thumbnail
+        ? "<img src='" + esc(first.thumbnail) + "' alt='' loading='lazy'>"
+        : "<div class='folder-card-glyph'>&#128193;</div>";
+    const actions = session.authenticated
+        ? "<div class='folder-card-actions'>" +
+            "<button type='button' class='tag-action-btn' data-action='rename' data-id='" + f.id + "' title='Rename folder'>&#9998;</button>" +
+            "<button type='button' class='tag-action-btn' data-action='delete' data-id='" + f.id + "' title='Delete folder'>&#10008;</button>" +
+          "</div>"
+        : "";
+    return "<div class='card folder-card' data-folder='" + f.id + "'>" +
+        visual +
+        actions +
+        "<div class='card-title'>" + esc(f.name) + "</div>" +
+        "<div class='card-sub'>" + f.count + " video" + (f.count === 1 ? "" : "s") + "</div>" +
+    "</div>";
 }
 
 function renderLibrary() {
@@ -443,8 +478,7 @@ function renderLibrary() {
     fetchJson("/api/videos?" + qs).then((data) => {
         videos = data;
         applyFilters();
-        // Folder chip counts (All/Unfiled) depend on the video list.
-        renderFoldersBar();
+        renderBreadcrumb();
         updateSyncStatus("Synced " + new Date().toLocaleTimeString());
         loadQueue();
     }).catch(() => {
@@ -818,9 +852,9 @@ document.getElementById("delete-selected-btn").addEventListener("click", functio
 let activeTag = null;
 let tagsData = [];
 let foldersData = [];
-// Folder filter state: null = all videos, "unfiled" = videos in no folder,
-// otherwise the id of a folder.
-let activeFolder = null;
+// Folder navigation state (file-manager style): null = root view (top-level
+// folder cards + unfiled videos), otherwise the id of the folder being viewed.
+let currentFolder = null;
 
 function loadTagsAndFolders() {
     fetchJson("/api/tags").then(function (list) {
@@ -836,10 +870,16 @@ function loadTagsAndFolders() {
 function loadFolders() {
     fetchJson("/api/folders").then(function (list) {
         foldersData = list || [];
-        renderFoldersBar();
+        // If the folder being viewed was deleted (e.g. in another tab), fall
+        // back to the root view.
+        if (currentFolder !== null && !foldersData.some(function (f) { return f.id === currentFolder; })) {
+            currentFolder = null;
+        }
+        renderBreadcrumb();
+        applyFilters();
     }).catch(function () {
         foldersData = [];
-        renderFoldersBar();
+        renderBreadcrumb();
     });
 }
 
@@ -932,100 +972,93 @@ function mergeTag(oldName, newName) {
 
 // --- Folders ----------------------------------------------------------------
 
-// One folder chip. `key` is null (All), "unfiled", or a folder id.
-function folderChip(key, name, count) {
-    const active = activeFolder === key ? " active" : "";
-    const dataKey = key === null ? "" : key;
-    let html = "<span class='folder-chip" + active + "' data-key='" + dataKey + "'>";
-    html += "<button type='button' class='folder-chip-toggle' data-key='" + dataKey + "'>" +
-        esc(name) + " <span class='tag-count'>" + count + "</span></button>";
-    if (typeof key === "number" && session.authenticated) {
-        html += "<span class='tag-actions'>" +
-            "<button type='button' class='tag-action-btn' data-action='rename' data-id='" + key + "' title='Rename folder'>&#9998;</button>" +
-            "<button type='button' class='tag-action-btn' data-action='delete' data-id='" + key + "' title='Delete folder'>&#10008;</button>" +
-            "</span>";
-    }
-    html += "</span>";
-    return html;
-}
-
-function renderFoldersBar() {
-    const el = document.getElementById("folders-bar");
+// Breadcrumb: Library › parent › … › current folder. Clicking a crumb
+// navigates there; "Library" doubles as the drop target that takes videos out
+// of folders.
+function renderBreadcrumb() {
+    const el = document.getElementById("folder-breadcrumb");
     if (!el) return;
-    const unfiledCount = videos.filter(function (v) { return v.folder_id == null; }).length;
-    const chips = [folderChip(null, "All", videos.length), folderChip("unfiled", "Unfiled", unfiledCount)];
-    foldersData.forEach(function (f) {
-        chips.push(folderChip(f.id, f.name, f.count));
+    // Chain from the root down to the current folder.
+    const chain = AppLogic.folderBreadcrumbChain(foldersData, currentFolder);
+    let html = "<button type='button' class='crumb" + (currentFolder === null ? " active" : "") + "' data-folder=''>Library</button>";
+    chain.forEach(function (f, i) {
+        const isLast = i === chain.length - 1;
+        html += "<span class='crumb-sep'>\u203A</span>" +
+            "<button type='button' class='crumb" + (isLast ? " active" : "") + "' data-folder='" + f.id + "'>" +
+            esc(f.name) + "</button>";
     });
-    el.innerHTML = chips.join("");
+    el.innerHTML = html;
 
-    el.querySelectorAll(".folder-chip-toggle").forEach(function (btn) {
+    el.querySelectorAll(".crumb").forEach(function (btn) {
         btn.addEventListener("click", function () {
-            const raw = btn.dataset.key;
-            const key = raw === "" ? null : (raw === "unfiled" ? "unfiled" : parseInt(raw));
-            // Clicking the active chip toggles the filter off (back to All).
-            activeFolder = activeFolder === key ? null : key;
-            applyFilters();
-            renderFoldersBar();
+            const raw = btn.dataset.folder;
+            navigateToFolder(raw === "" ? null : parseInt(raw));
         });
     });
 
     if (!session.authenticated) return;
-
-    // Drop targets: drag a video card onto a chip to file it. Folder chips
-    // file into that folder; the Unfiled chip takes videos out of folders.
-    el.querySelectorAll(".folder-chip").forEach(function (chip) {
-        // "All" is a view, not a filing destination — no drops there.
-        if (chip.dataset.key === "") return;
-        chip.addEventListener("dragover", function (e) {
-            e.preventDefault();
-            e.dataTransfer.dropEffect = "move";
-            chip.classList.add("drop-target");
-        });
-        chip.addEventListener("dragleave", function () {
-            chip.classList.remove("drop-target");
-        });
-        chip.addEventListener("drop", function (e) {
-            e.preventDefault();
-            chip.classList.remove("drop-target");
-            const videoId = parseInt(e.dataTransfer.getData("text/plain"));
-            if (!videoId) return;
-            const raw = chip.dataset.key;
-            const folderId = raw === "" || raw === "unfiled" ? null : parseInt(raw);
-            moveVideoToFolder(videoId, folderId);
-        });
+    // Dropping a video on "Library" takes it out of any folder.
+    const rootCrumb = el.querySelector(".crumb[data-folder='']");
+    rootCrumb.addEventListener("dragover", function (e) {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "move";
+        rootCrumb.classList.add("drop-target");
     });
-
-    el.querySelectorAll(".tag-action-btn").forEach(function (btn) {
-        btn.addEventListener("click", function () {
-            const id = parseInt(btn.dataset.id);
-            const folder = foldersData.find(function (f) { return f.id === id; });
-            const action = btn.dataset.action;
-            if (action === "rename") {
-                const newName = prompt("Rename folder '" + (folder ? folder.name : id) + "' to:", folder ? folder.name : "");
-                if (newName === null) return;
-                const trimmed = newName.trim();
-                if (!trimmed || trimmed === (folder ? folder.name : "")) return;
-                fetch("/api/folders/" + id, {
-                    method: "PUT",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ name: trimmed }),
-                }).then(function (r) {
-                    if (r.ok) loadFolders();
-                }).catch(function () {});
-            } else if (action === "delete") {
-                if (!confirm("Delete folder '" + (folder ? folder.name : id) + "'? Videos inside become unfiled — they are not deleted.")) return;
-                fetch("/api/folders/" + id, { method: "DELETE" }).then(function (r) {
-                    if (r.ok) {
-                        if (activeFolder === id) activeFolder = null;
-                        loadFolders();
-                        renderLibraryCards();
-                    }
-                }).catch(function () {});
-            }
-        });
+    rootCrumb.addEventListener("dragleave", function () {
+        rootCrumb.classList.remove("drop-target");
+    });
+    rootCrumb.addEventListener("drop", function (e) {
+        e.preventDefault();
+        rootCrumb.classList.remove("drop-target");
+        const videoId = parseInt(e.dataTransfer.getData("text/plain"));
+        if (!videoId) return;
+        moveVideoToFolder(videoId, null);
     });
 }
+
+// Enter a folder (id) or go back to the root view (null).
+function navigateToFolder(id) {
+    if (id === currentFolder) return;
+    currentFolder = id;
+    applyFilters();
+    renderBreadcrumb();
+}
+
+// Rename or delete a folder from its card's action buttons (admin only).
+function folderAction(action, id) {
+    const folder = foldersData.find(function (f) { return f.id === id; });
+    const name = folder ? folder.name : String(id);
+    if (action === "rename") {
+        const newName = prompt("Rename folder '" + name + "' to:", name);
+        if (newName === null) return;
+        const trimmed = newName.trim();
+        if (!trimmed || trimmed === name) return;
+        fetch("/api/folders/" + id, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name: trimmed }),
+        }).then(function (r) {
+            if (r.ok) loadFolders();
+        }).catch(function () {});
+    } else if (action === "delete") {
+        if (!confirm("Delete folder '" + name + "' and everything inside it? Videos become unfiled — they are not deleted.")) return;
+        fetch("/api/folders/" + id, { method: "DELETE" }).then(function (r) {
+            if (!r.ok) return;
+            // If we were viewing the deleted folder (or somewhere inside its
+            // subtree), fall back to its parent — or the root if needed.
+            const parentId = folder ? folder.parent_id : null;
+            const wasInside = currentFolder === id || (folder && AppLogic.isDescendantOf(foldersData, currentFolder, id));
+            if (wasInside) {
+                currentFolder = parentId !== null && foldersData.some(function (f) { return f.id === parentId; })
+                    ? parentId
+                    : null;
+            }
+            loadFolders();
+        }).catch(function () {});
+    }
+}
+
+
 
 // Move a video into a folder (folder_id) or out of any folder (null).
 function moveVideoToFolder(videoId, folderId) {
@@ -1045,6 +1078,8 @@ function moveVideoToFolder(videoId, folderId) {
     }).catch(function () {});
 }
 
+// Create a folder in the current view — inside a folder this makes a
+// subfolder, at the root a top-level folder.
 document.getElementById("folder-create-btn").addEventListener("click", function () {
     const input = document.getElementById("folder-name");
     const name = (input.value || "").trim();
@@ -1052,7 +1087,7 @@ document.getElementById("folder-create-btn").addEventListener("click", function 
     fetch("/api/folders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: name }),
+        body: JSON.stringify({ name: name, parent_id: currentFolder }),
     }).then(function (r) {
         if (r.ok) {
             input.value = "";
@@ -1069,10 +1104,11 @@ document.getElementById("bulk-folder-btn").addEventListener("click", function ()
     if (ids.length === 0) return;
     const name = prompt("Folder name for selected videos:");
     if (!name || !name.trim()) return;
+    // Created inside the current view (a subfolder when one is open).
     fetch("/api/folders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: name.trim() }),
+        body: JSON.stringify({ name: name.trim(), parent_id: currentFolder }),
     }).then(function (r) {
         return r.json();
     }).then(function (data) {
@@ -1096,6 +1132,7 @@ document.getElementById("bulk-folder-btn").addEventListener("click", function ()
 });
 
 // Tags-filter-aware applyFilters (search/codec/fav on top)
+// Apply search/codec/favorite/tag filters plus the current folder view.
 function applyFilters() {
     const q = document.getElementById("search-input").value.toLowerCase();
     const codec = document.getElementById("codec-filter").value.toLowerCase();
@@ -1107,7 +1144,8 @@ function applyFilters() {
              v.description.toLowerCase().includes(q) ||
              v.tags.toLowerCase().includes(q)) &&
             (codec === "" || v.codec.toLowerCase().includes(codec)) &&
-            (!favOnly || v.favorite);
+            (!favOnly || v.favorite) &&
+            AppLogic.folderMatches(v, currentFolder);
     });
     renderLibraryCards();
 }

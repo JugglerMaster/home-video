@@ -47,10 +47,52 @@ function shouldCenter(containerWidth, naturalW, naturalH, availableHeight) {
     return fitWidth(containerWidth, naturalW, naturalH, availableHeight) !== "100%";
 }
 
+// --- Folder navigation (file-manager style) ---------------------------------
+
+// Does a video belong in the current folder view? The root view (null) shows
+// unfiled videos; inside a folder, only that folder's direct videos.
+function folderMatches(video, currentFolder) {
+    if (currentFolder == null) return video.folder_id == null;
+    return video.folder_id === currentFolder;
+}
+
+// Folders shown as cards in the current view: direct children of the folder
+// being viewed (top-level folders at the root).
+function childFolders(folders, currentFolder) {
+    return folders.filter(function (f) {
+        return (f.parent_id || null) === (currentFolder || null);
+    });
+}
+
+// Is folder `id` inside the subtree rooted at `rootId`? Walks parent_id up
+// the folder list (guarded against cycles).
+function isDescendantOf(folders, id, rootId) {
+    let cur = folders.find(function (f) { return f.id === id; });
+    let guard = 0;
+    while (cur && cur.parent_id != null && guard++ < 100) {
+        if (cur.parent_id === rootId) return true;
+        cur = folders.find(function (f) { return f.id === cur.parent_id; });
+    }
+    return false;
+}
+
+// Breadcrumb chain: folders from the root down to the current folder
+// (inclusive). An unknown currentFolder yields an empty chain.
+function folderBreadcrumbChain(folders, currentFolder) {
+    const chain = [];
+    let cur = currentFolder == null ? null : folders.find(function (f) { return f.id === currentFolder; });
+    let guard = 0;
+    while (cur && guard++ < 100) {
+        chain.unshift(cur);
+        cur = cur.parent_id == null ? null : folders.find(function (f) { return f.id === cur.parent_id; });
+    }
+    return chain;
+}
+
 if (typeof window !== "undefined") {
-    window.AppLogic = { DETAIL_HOME, VALID_TABS, restoreSavedTab, homeForTab, persistedHomeForTab, debounce, fitWidth, shouldCenter };
+    window.AppLogic = { DETAIL_HOME, VALID_TABS, restoreSavedTab, homeForTab, persistedHomeForTab, debounce, fitWidth, shouldCenter, folderMatches, childFolders, isDescendantOf, folderBreadcrumbChain };
 }
 
 if (typeof module !== "undefined" && module.exports) {
-    module.exports = { DETAIL_HOME, VALID_TABS, restoreSavedTab, homeForTab, persistedHomeForTab, debounce, fitWidth, shouldCenter };
+    module.exports = { DETAIL_HOME, VALID_TABS, restoreSavedTab, homeForTab, persistedHomeForTab, debounce, fitWidth, shouldCenter, folderMatches, childFolders, isDescendantOf, folderBreadcrumbChain };
 }

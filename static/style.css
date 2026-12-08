@@ -804,40 +804,59 @@ footer {
 .section-head h3 { margin: 0; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
 #bulk-folder-btn { font-size: 0.78rem; }
 
-.folders-bar {
+/* Folder breadcrumb navigation: Library › Parent › Current. */
+.folder-breadcrumb {
     display: flex;
     flex-wrap: wrap;
-    gap: 0.35rem;
+    gap: 0.15rem;
+    align-items: center;
     margin: 0.5rem 0 0.25rem;
-    align-items: center;
 }
-.folder-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.3rem;
-    background: rgba(255,255,255,0.04);
-    border: 1px solid var(--border);
-    border-radius: 20px;
-    padding: 0.18rem 0.35rem 0.18rem 0.4rem;
+.crumb {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    color: var(--fg);
+    font-size: 0.85rem;
+    cursor: pointer;
+    padding: 0.15rem 0.45rem;
 }
-.folder-chip.active {
+.crumb:hover { color: var(--accent); border-color: var(--border); }
+.crumb.active {
+    color: var(--accent);
     border-color: var(--accent);
-    box-shadow: 0 0 0 1px var(--accent);
+    cursor: default;
 }
-.folder-chip.drop-target {
+.crumb.drop-target {
     border-color: var(--accent);
     background: rgba(255,255,255,0.12);
+}
+.crumb-sep { color: var(--muted); font-size: 0.85rem; }
+
+/* Folder cards in the library grid — same grid as video cards, first video's
+   thumbnail (or a folder glyph), name, and video count. */
+.folder-card-glyph {
+    height: 90px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 2.4rem;
+    background: rgba(255,255,255,0.05);
+}
+.folder-card.drop-target {
+    border-color: var(--accent);
     box-shadow: 0 0 0 2px var(--accent);
 }
-.folder-chip-toggle {
-    background: transparent;
-    border: none;
-    color: var(--fg);
-    font-size: 0.82rem;
-    cursor: pointer;
-    padding: 0.05rem 0.3rem;
+.folder-card-actions {
+    position: absolute;
+    top: 0.35rem;
+    right: 0.35rem;
+    display: flex;
+    gap: 0.15rem;
+    background: rgba(0,0,0,0.55);
+    border-radius: 4px;
+    padding: 0.1rem 0.15rem;
 }
-.folder-chip-toggle:hover { color: var(--accent); }
 .folders-hint { color: var(--muted); font-size: 0.75rem; margin: 0.2rem 0 0; }
 .card.dragging { opacity: 0.4; }
 .cq-remote-badge {

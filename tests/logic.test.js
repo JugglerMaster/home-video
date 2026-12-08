@@ -68,4 +68,37 @@ assert.ok(tall.endsWith("px"));
 assert.strictEqual(logic.shouldCenter(800, 1920, 1080, 400), true);
 assert.strictEqual(logic.shouldCenter(800, 1920, 1080, 500), false);
 
+// --- Folder navigation (file-manager style) ---------------------------------
+
+// Fixture tree: 1 "Kids" (root) > 2 "Songs" (child of 1); 3 "Movies" (root).
+const folders = [
+    { id: 1, parent_id: null },
+    { id: 2, parent_id: 1 },
+    { id: 3, parent_id: null },
+];
+
+// Root view shows only unfiled videos; folder views show their direct videos.
+assert.strictEqual(logic.folderMatches({ folder_id: null }, null), true);
+assert.strictEqual(logic.folderMatches({ folder_id: 1 }, null), false);
+assert.strictEqual(logic.folderMatches({ folder_id: 1 }, 1), true);
+assert.strictEqual(logic.folderMatches({ folder_id: 2 }, 1), false); // not direct
+assert.strictEqual(logic.folderMatches({ folder_id: 1 }, 2), false);
+
+// Child folders: top level at root, direct children inside a folder.
+assert.deepStrictEqual(logic.childFolders(folders, null).map(function (f) { return f.id; }), [1, 3]);
+assert.deepStrictEqual(logic.childFolders(folders, 1).map(function (f) { return f.id; }), [2]);
+assert.deepStrictEqual(logic.childFolders(folders, 2), []);
+
+// Descendant checks walk the parent chain.
+assert.strictEqual(logic.isDescendantOf(folders, 2, 1), true);
+assert.strictEqual(logic.isDescendantOf(folders, 3, 1), false);
+assert.strictEqual(logic.isDescendantOf(folders, 1, 2), false);
+assert.strictEqual(logic.isDescendantOf(folders, 2, 3), false);
+
+// Breadcrumb chain: root → current, inclusive; unknown current → empty.
+assert.deepStrictEqual(logic.folderBreadcrumbChain(folders, null), []);
+assert.deepStrictEqual(logic.folderBreadcrumbChain(folders, 2).map(function (f) { return f.id; }), [1, 2]);
+assert.deepStrictEqual(logic.folderBreadcrumbChain(folders, 3).map(function (f) { return f.id; }), [3]);
+assert.deepStrictEqual(logic.folderBreadcrumbChain(folders, 999), []);
+
 console.log("logic.test.js: all assertions passed");
