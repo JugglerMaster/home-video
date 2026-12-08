@@ -41,6 +41,9 @@ use crate::ingest::refresh_notification_for_video;
 
 const STATIC_DIR: &str = "./static";
 const CONFIG_PATH_DEFAULT: &str = "./config.json";
+/// Admin session lifetime, matching the cookie's Max-Age. Sessions are
+/// persisted in SQLite so a server restart doesn't log anyone out.
+const SESSION_TTL_SECONDS: i64 = 86400;
 
 /// A video currently being converted (re-encoded) at ingest time.
 #[derive(Clone, Debug)]
@@ -728,6 +731,22 @@ async fn admin_get() -> Response {
     serve_file("admin.html").await
 }
 
+/// Copy still-valid session tokens from the SQLite store into the in-memory
+/// set at startup, so a restart (deploy, reboot) keeps admins logged in.
+fn restore_sessions(state: &AppState) {
+    if let Some(db) = state.db.lock().unwrap().as_ref() {
+        match db.list_sessions() {
+            Ok(tokens) => {
+                let mut sessions = state.sessions.lock().unwrap();
+                for t in tokens {
+                    sessions.insert(t);
+                }
+            }
+            Err(e) => eprintln!("session restore error: {e}"),
+        }
+    }
+}
+
 /// POST /admin/login → verify password, set a session cookie.
 async fn login(
     State(state): State<AppState>,
@@ -745,6 +764,14 @@ async fn login(
     }
     let token = random_token();
     state.sessions.lock().unwrap().insert(token.clone());
+    // Persist the token so the session survives restarts (a deploy used to
+    // log everyone out mid-drag while the cookie was still alive). The DB
+    // copy expires with the cookie, so nothing lives longer than the browser.
+    if let Some(db) = state.db.lock().unwrap().as_ref() {
+        if let Err(e) = db.save_session(&token, SESSION_TTL_SECONDS) {
+            eprintln!("session persist error: {e}");
+        }
+    }
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/json; charset=utf-8")
@@ -753,8 +780,16 @@ async fn login(
         .expect("build response")
 }
 
-/// POST /admin/logout → clear the session cookie.
-async fn logout() -> Response {
+/// POST /admin/logout → clear the session cookie and revoke the token.
+async fn logout(State(state): State<AppState>, req: Request<Body>) -> Response {
+    if let Some(token) = session_token(&req) {
+        state.sessions.lock().unwrap().remove(&token);
+        if let Some(db) = state.db.lock().unwrap().as_ref() {
+            if let Err(e) = db.delete_session(&token) {
+                eprintln!("session revoke error: {e}");
+            }
+        }
+    }
     Response::builder()
         .status(StatusCode::OK)
         .header("Set-Cookie", "session=; Path=/; Max-Age=0")
@@ -3521,6 +3556,10 @@ pub async fn run() -> anyhow::Result<()> {
     };
     let state = AppState::new(config_path, existing_config, port, db);
 
+    // Keep admins logged in across restarts: the session cookie outlives the
+    // process, so restore the tokens from SQLite before serving requests.
+    restore_sessions(&state);
+
     // Surface interrupted downloads from a previous container incarnation as
     // failed jobs in the queue (the in-memory store is lost on restart).
     import::recover_stale_downloads(&state);
@@ -4395,6 +4434,81 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json["authenticated"], false);
+    }
+
+    #[tokio::test]
+    async fn login_session_survives_a_server_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("home-video.db");
+        let db = Db::new(&db_path).unwrap();
+        db.create_schema().unwrap();
+        let cfg = config::Config {
+            port: 8080,
+            watch_dirs: vec![],
+            youtube_download_dir: String::new(),
+            data_dir: dir.path().to_string_lossy().to_string(),
+            scan_interval_s: 5,
+            anonymous_view: false,
+            admin_password_hash: auth::hash_password("hunter2"),
+            version_check_url: String::new(),
+            convert_quality: "medium".to_string(),
+            default_convert_format: "h264".to_string(),
+            convert_all: true,
+            convert_threads: None,
+            upnp: config::UpnpSettings {
+                enabled: false,
+                discovery_interval_s: 30,
+                server_ip: String::new(),
+            },
+            remote_compute: config::RemoteComputeSettings::default(),
+        };
+
+        // "Process 1": log in and capture the session cookie it sets.
+        let state = AppState::new(dir.path().join("config.json"), Some(cfg.clone()), 8080, Some(db));
+        restore_sessions(&state); // nothing persisted yet
+        let resp = build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/login")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"password":"hunter2"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cookie = resp
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(cookie.starts_with("session="));
+
+        // "Process 2" after a restart: fresh connection to the same DB file.
+        // The cookie outlived the process, so the session must be restored.
+        let db2 = Db::new(&db_path).unwrap();
+        let state2 = AppState::new(dir.path().join("config.json"), Some(cfg.clone()), 8080, Some(db2));
+        restore_sessions(&state2);
+        let resp = call_api(&state2, "GET", "/api/session", "", &cookie).await;
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["authenticated"], true, "session must survive a restart");
+
+        // Logout revokes the token, and the revocation survives too.
+        let resp = call_api(&state2, "POST", "/admin/logout", "", &cookie).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let db3 = Db::new(&db_path).unwrap();
+        let state3 = AppState::new(dir.path().join("config.json"), Some(cfg), 8080, Some(db3));
+        restore_sessions(&state3);
+        let resp = call_api(&state3, "GET", "/api/session", "", &cookie).await;
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["authenticated"], false, "revoked session must not come back");
     }
 
     #[tokio::test]

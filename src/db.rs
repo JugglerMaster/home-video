@@ -208,6 +208,9 @@ impl Db {
                 created_at    TEXT NOT NULL,
                 updated_at    TEXT NOT NULL,
                 FOREIGN KEY (video_id) REFERENCES videos(id) ON DELETE CASCADE
+            ); CREATE TABLE IF NOT EXISTS admin_sessions (
+                token      TEXT PRIMARY KEY NOT NULL,
+                expires_at INTEGER NOT NULL
             ); CREATE TABLE IF NOT EXISTS notifications (
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,
                 video_id        INTEGER NULL,
@@ -1507,6 +1510,46 @@ impl Db {
         )?;
         Ok(())
     }
+
+    // ------------------------------------------------------------------
+    // Admin sessions (persisted so a restart/deploy doesn't log everyone out)
+    // ------------------------------------------------------------------
+
+    /// Store an admin session token with a lifetime of `ttl_seconds`. Expired
+    /// rows are purged opportunistically so the table stays small.
+    pub fn save_session(&self, token: &str, ttl_seconds: i64) -> anyhow::Result<()> {
+        let now = now_unix();
+        self.conn.execute(
+            "DELETE FROM admin_sessions WHERE expires_at <= ?1",
+            [now],
+        )?;
+        self.conn.execute(
+            "INSERT INTO admin_sessions (token, expires_at) VALUES (?1, ?2) \
+             ON CONFLICT(token) DO UPDATE SET expires_at = excluded.expires_at",
+            rusqlite::params![token, now + ttl_seconds],
+        )?;
+        Ok(())
+    }
+
+    /// Tokens that are still within their lifetime, for restoring the
+    /// in-memory session set at startup.
+    pub fn list_sessions(&self) -> anyhow::Result<Vec<String>> {
+        let now = now_unix();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT token FROM admin_sessions WHERE expires_at > ?1")?;
+        let tokens = stmt
+            .query_map([now], |row| row.get::<_, String>(0))?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(tokens)
+    }
+
+    /// Drop a session (logout), so the cookie token stops working immediately.
+    pub fn delete_session(&self, token: &str) -> anyhow::Result<()> {
+        self.conn.execute("DELETE FROM admin_sessions WHERE token = ?1", [token])?;
+        Ok(())
+    }
 }
 
 
@@ -1544,6 +1587,21 @@ mod tests {
         let db = Db::new(&path).unwrap();
         db.create_schema().unwrap();
         (db, dir)
+    }
+
+    #[test]
+    fn admin_sessions_persist_and_expire() {
+        let (db, dir) = make_db();
+        db.save_session("tok-live", 3600).unwrap();
+        db.save_session("tok-dead", -10).unwrap(); // already expired on save
+        assert_eq!(db.list_sessions().unwrap(), vec!["tok-live".to_string()]);
+
+        // A fresh connection to the same file sees the same session.
+        let db2 = Db::new(&dir.path().join("test.db")).unwrap();
+        assert_eq!(db2.list_sessions().unwrap(), vec!["tok-live".to_string()]);
+
+        db2.delete_session("tok-live").unwrap();
+        assert!(db2.list_sessions().unwrap().is_empty());
     }
 
     #[test]
