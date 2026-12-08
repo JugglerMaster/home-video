@@ -2942,12 +2942,14 @@ async fn list_notifications(State(state): State<AppState>, _req: Request<Body>) 
         .filter(|j| j.status == queue::JobStatus::Downloading || j.status == queue::JobStatus::Converting)
         .collect();
 
-    // Active remote conversion jobs keyed by video_id. Jobs deferred to
-    // remote report worker progress only in `conversion_jobs`; the in-memory
-    // queue entry's own pct/text stays stale, so overlay it here. Titles are
-    // collected in the same lock scope for DB-only entries below.
-    let (remote_by_video, title_by_video): (
-        std::collections::HashMap<u64, crate::db::RemoteConversionJob>,
+    // Active remote conversion jobs. Jobs deferred to remote report worker
+    // progress only in `conversion_jobs`; the in-memory queue entry's own
+    // pct/text stays stale, so overlay it here. Titles are collected in the
+    // same lock scope for DB-only entries below. `remote_jobs` keeps the
+    // deterministic (id-ascending) order used when appending DB-only rows;
+    // `remote_by_video` is the lookup map.
+    let (remote_jobs, title_by_video): (
+        Vec<crate::db::RemoteConversionJob>,
         std::collections::HashMap<u64, String>,
     ) = {
         let db_guard = state.db.lock().unwrap();
@@ -2960,12 +2962,13 @@ async fn list_notifications(State(state): State<AppState>, _req: Request<Body>) 
                         titles.insert(j.video_id, v.title);
                     }
                 }
-                let map = jobs.into_iter().map(|j| (j.video_id, j)).collect();
-                (map, titles)
+                (jobs, titles)
             }
-            None => (std::collections::HashMap::new(), std::collections::HashMap::new()),
+            None => (Vec::new(), std::collections::HashMap::new()),
         }
     };
+    let remote_by_video: std::collections::HashMap<u64, crate::db::RemoteConversionJob> =
+        remote_jobs.iter().cloned().map(|j| (j.video_id, j)).collect();
 
     let notifications: Vec<serde_json::Value> = {
         let db_guard = state.db.lock().unwrap();
@@ -3054,14 +3057,15 @@ async fn list_notifications(State(state): State<AppState>, _req: Request<Body>) 
     // `remote_only` tells the UI these are display-only (no in-memory job
     // to cancel/retry).
     let covered: HashSet<u64> = inflight_jobs.iter().filter_map(|j| j.video_id).collect();
-    for (vid, rj) in &remote_by_video {
-        if covered.contains(vid) {
+    for rj in &remote_jobs {
+        if covered.contains(&rj.video_id) {
             continue;
         }
+        let vid = rj.video_id;
         inflight_list.push(json!({
             "id": rj.id,
-            "video_id": *vid,
-            "title": title_by_video.get(vid).cloned().unwrap_or_default(),
+            "video_id": vid,
+            "title": title_by_video.get(&vid).cloned().unwrap_or_default(),
             "url": serde_json::Value::Null,
             "source_exists": true,
             "status": "converting",
@@ -3074,6 +3078,19 @@ async fn list_notifications(State(state): State<AppState>, _req: Request<Body>) 
             "updated_at": rj.updated_at,
         }));
     }
+
+    // Stable, deterministic order: the conversion a worker is actively
+    // leased to stays at the top of the list; everything else keeps its
+    // existing order (in-memory newest-first, DB-only oldest-first).
+    // sort_by_key is stable, so rows never reshuffle between polls.
+    inflight_list.sort_by_key(|v| {
+        let leased = v["video_id"]
+            .as_u64()
+            .and_then(|vid| remote_by_video.get(&vid))
+            .map(|rj| rj.status == "leased")
+            .unwrap_or(false);
+        !leased
+    });
 
     let inflight_count = inflight_list.len();
     json_response(
@@ -4778,6 +4795,39 @@ mod tests {
         assert_eq!(inflight[0]["remote_only"], serde_json::Value::Bool(true));
         assert_eq!(inflight[0]["progress_pct"], serde_json::json!(11.5));
         assert_eq!(inflight[0]["title"], serde_json::json!("Remote Alpha"));
+
+        // Ordering: with several DB-only jobs, the leased (actively
+        // converting) one stays at the top and the order is identical
+        // across polls — no reshuffling between updates.
+        let extra = ["Remote Beta", "Remote Gamma", "Remote Delta"]
+            .iter()
+            .enumerate()
+            .map(|(i, title)| {
+                let mut db_guard = state.db.lock().unwrap();
+                let db = db_guard.as_mut().unwrap();
+                let vid = db.insert_video(&sample_video(title, &format!("fp-remote-{}", i))).unwrap();
+                db.create_conversion_job(vid).unwrap().unwrap();
+                vid
+            })
+            .collect::<Vec<u64>>();
+
+        let mut first_order: Option<Vec<u64>> = None;
+        for _ in 0..3 {
+            let resp = remote_json(&state, "GET", "/api/notifications", "", &[]).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: serde_json::Value = serde_json::from_slice(&http_body(resp).await).unwrap();
+            let inflight = body["in_flight"].as_array().unwrap();
+            assert_eq!(inflight.len(), 4);
+            let order: Vec<u64> = inflight.iter().map(|j| j["video_id"].as_u64().unwrap()).collect();
+            // The leased job stays at the top; pending jobs follow in
+            // creation order, identically on every poll.
+            assert_eq!(order[0], video_id);
+            assert_eq!(&order[1..], &extra[..]);
+            match &first_order {
+                None => first_order = Some(order),
+                Some(prev) => assert_eq!(&order, prev),
+            }
+        }
     }
 
     #[tokio::test]
