@@ -390,9 +390,12 @@ function renderLibraryCards() {
             e.dataTransfer.setData("text/plain", card.dataset.id);
             e.dataTransfer.effectAllowed = "move";
             card.classList.add("dragging");
+            // Highlight every legal drop zone while the drag is in flight.
+            document.body.classList.add("dragging-video");
         });
         card.addEventListener("dragend", function () {
             card.classList.remove("dragging");
+            document.body.classList.remove("dragging-video");
         });
     });
     el.querySelectorAll(".card-checkbox").forEach(function (cb) {
@@ -795,6 +798,12 @@ function updateSelectedCount() {
         const countEl = document.getElementById("selected-count-btn");
         if (countEl) countEl.textContent = selectedIds.size;
     }
+    const unfileBtn = document.getElementById("bulk-unfile-btn");
+    if (unfileBtn) {
+        unfileBtn.style.display = selectedIds.size > 0 ? "inline-block" : "none";
+        const countEl = document.getElementById("unfile-count-btn");
+        if (countEl) countEl.textContent = selectedIds.size;
+    }
 }
 
 // "Select all" toggles every visible (filtered) video checkbox.
@@ -1134,7 +1143,26 @@ document.getElementById("bulk-folder-btn").addEventListener("click", function ()
     }).catch(function () {});
 });
 
-// Tags-filter-aware applyFilters (search/codec/fav on top)
+// Take every selected video out of its folder (unfiled), the inverse of the
+// "New folder from selection" bulk action and of dragging onto the Library bar.
+document.getElementById("bulk-unfile-btn").addEventListener("click", function () {
+    if (!session.authenticated) return;
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    Promise.all(ids.map(function (vid) {
+        return fetch("/api/videos/" + vid + "/folder", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ folder_id: null }),
+        });
+    })).then(function () {
+        selectedIds.clear();
+        updateSelectedCount();
+        loadFolders();
+        renderLibrary();
+    }).catch(function () {});
+});
+
 // Apply search/codec/favorite/tag filters plus the current folder view.
 function applyFilters() {
     const q = document.getElementById("search-input").value.toLowerCase();
@@ -1917,6 +1945,10 @@ function updateDeleteButtons() {
     const bulkBtn = document.getElementById("bulk-folder-btn");
     if (bulkBtn) {
         bulkBtn.style.display = isAdmin && selectedIds.size > 0 ? "inline-block" : "none";
+    }
+    const unfileBtn = document.getElementById("bulk-unfile-btn");
+    if (unfileBtn) {
+        unfileBtn.style.display = isAdmin && selectedIds.size > 0 ? "inline-block" : "none";
     }
     updateCastSection();
 }

@@ -860,6 +860,18 @@ footer {
     padding: 0.1rem 0.15rem;
 }
 .folders-hint { color: var(--muted); font-size: 0.75rem; margin: 0.2rem 0 0; }
+
+/* While a video is being dragged, show where it can land: folder cards
+   (file it) and the Library bar (take it out). */
+body.dragging-video .folder-card {
+    outline: 2px dashed var(--accent);
+    outline-offset: -2px;
+}
+body.dragging-video .folder-breadcrumb {
+    outline: 2px dashed var(--accent);
+    outline-offset: -2px;
+    background: rgba(255, 255, 255, 0.05);
+}
 .card.dragging { opacity: 0.4; }
 .cq-remote-badge {
     display: inline-block;
