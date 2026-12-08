@@ -1646,7 +1646,19 @@ function renderAdmin() {
             dashboard.style.display = "none";
         }
         updateDeleteButtons();
+        updateAuthHint();
     });
+}
+
+// Signed-out visitors can browse but not file videos; the drop zones then
+// refuse the drag (browser no-drop cursor). Explain why instead of letting
+// people guess.
+function updateAuthHint() {
+    const hint = document.querySelector(".folders-hint");
+    if (!hint) return;
+    hint.textContent = session.authenticated
+        ? "Click a folder card to open it. Drag video cards onto a folder card to file them; drop onto the Library bar to take them out."
+        : "Not signed in — open the Admin tab and sign in to file videos (drag cards onto folder cards).";
 }
 
 function renderAdminDashboard() {
@@ -1975,6 +1987,7 @@ function init() {
     fetchJson("/api/session").then(function (j) {
         session = j;
         updateDeleteButtons();
+        updateAuthHint();
     });
 
     const debouncedFilter = AppLogic.debounce(applyFilters, 150);
