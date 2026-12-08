@@ -387,8 +387,10 @@ function renderLibraryCards() {
         });
         // Drag a card onto a folder card (or the Library crumb) to file it.
         card.addEventListener("dragstart", function (e) {
-            e.dataTransfer.setData("text/plain", card.dataset.id);
-            e.dataTransfer.effectAllowed = "move";
+            if (e.dataTransfer) {
+                e.dataTransfer.setData("text/plain", card.dataset.id);
+                e.dataTransfer.effectAllowed = "move";
+            }
             card.classList.add("dragging");
             // Highlight every legal drop zone while the drag is in flight.
             document.body.classList.add("dragging-video");
