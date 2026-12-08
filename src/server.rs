@@ -297,6 +297,21 @@ async fn api_remote_claim(
     let body: RemoteClaimRequest = serde_json::from_str(&body_str).unwrap_or(RemoteClaimRequest {
         worker_id: String::new(),
     });
+    // Snapshot the conversion settings under a short-lived guard *before*
+    // taking the DB lock: holding DB across the config lock here inverts the
+    // order used by the list/complete endpoints (config→DB) and deadlocks.
+    let (quality, fmt, convert_all, threads) = {
+        let cfg = state.config.lock().unwrap();
+        match &*cfg {
+            Some(c) => (
+                c.convert_quality.clone(),
+                c.default_convert_format.clone(),
+                c.convert_all,
+                c.convert_threads,
+            ),
+            None => ("medium".to_string(), "h264".to_string(), false, None),
+        }
+    };
     let db_guard = state.db.lock().unwrap();
     let Some(db) = &*db_guard else {
         return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}));
@@ -307,16 +322,6 @@ async fn api_remote_claim(
     }
     match db.claim_conversion_job(&worker_id, lease_seconds()) {
         Ok(Some(job)) => {
-            let cfg = state.config.lock().unwrap();
-            let (quality, fmt, convert_all, threads) = match &*cfg {
-                Some(c) => (
-                    c.convert_quality.clone(),
-                    c.default_convert_format.clone(),
-                    c.convert_all,
-                    c.convert_threads,
-                ),
-                None => ("medium".to_string(), "h264".to_string(), false, None),
-            };
             let video = db.get_video_by_id(job.video_id).unwrap_or(None);
             let (codec, duration) = match video {
                 Some(v) => (v.codec.clone(), v.duration),
@@ -359,26 +364,34 @@ async fn api_remote_source(
     if lease_token.is_empty() {
         return json_response(StatusCode::BAD_REQUEST, json!({"error": "lease_token required"}));
     }
-    let db_guard = state.db.lock().unwrap();
-    let Some(db) = &*db_guard else {
-        return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}));
+    // Resolve the source path under a short-lived DB guard, then release it:
+    // the read below is slow blocking I/O (hundreds of MB for a real source)
+    // and must not hold the DB lock — every DB-backed endpoint (the whole page
+    // load) would stall for the duration of the helper's download.
+    let src_path = {
+        let db_guard = state.db.lock().unwrap();
+        let Some(db) = &*db_guard else {
+            return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}));
+        };
+        let job = match db.leased_job_by_token(id, &lease_token) {
+            Ok(None) => return json_response(StatusCode::NOT_FOUND, json!({"error": "job not found or lease expired"})),
+            Ok(Some(j)) => j,
+            Err(e) => return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()})),
+        };
+        let video = db.get_video_by_id(job.video_id).ok().flatten();
+        let Some(video) = video else {
+            return json_response(StatusCode::NOT_FOUND, json!({"error": "video not found"}));
+        };
+        std::path::PathBuf::from(&video.path)
     };
-    let job = match db.leased_job_by_token(id, &lease_token) {
-        Ok(None) => return json_response(StatusCode::NOT_FOUND, json!({"error": "job not found or lease expired"})),
-        Ok(Some(j)) => j,
-        Err(e) => return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e.to_string()})),
-    };
-    let video = db.get_video_by_id(job.video_id).ok().flatten();
-    let Some(video) = video else {
-        return json_response(StatusCode::NOT_FOUND, json!({"error": "video not found"}));
-    };
-    let src_path = std::path::PathBuf::from(&video.path);
     if !src_path.exists() {
         return json_response(StatusCode::NOT_FOUND, json!({"error": "source missing"}));
     }
-    // Content-Length so the helper can sanity-check the download.
-    let len = std::fs::metadata(&src_path).map(|m| m.len()).unwrap_or(0);
+    // Content-Length so the helper can sanity-check the download. The length
+    // comes from the bytes actually read — metadata().len() is 0 for special
+    // files (and races the read for regular ones).
     let bytes = std::fs::read(&src_path).unwrap_or_default();
+    let len = bytes.len();
     return match Response::builder()
         .status(StatusCode::OK)
         .header(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("video/mp4"))
@@ -497,11 +510,17 @@ async fn api_remote_complete(
         }
     };
 
-    let cfg_guard = state.config.lock().unwrap();
-    let Some(cfg) = &*cfg_guard else {
-        return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}));
+    // Snapshot data_dir under a short-lived guard, then release it: unpacking
+    // is slow blocking I/O and must not hold the config lock — the helper's
+    // claim poll and the queue page-load both need it, and holding config
+    // across the DB locks below inverts their order.
+    let data_dir = {
+        let cfg_guard = state.config.lock().unwrap();
+        let Some(cfg) = &*cfg_guard else {
+            return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}));
+        };
+        std::path::PathBuf::from(&cfg.data_dir)
     };
-    let data_dir = std::path::PathBuf::from(&cfg.data_dir);
 
     // 2. Unpack — the payload is never trusted (path traversal, sizes, count).
     let unpacked = match crate::remote_jobs::unpack_artifacts(&body_bytes, &data_dir, job.video_id) {
@@ -592,11 +611,17 @@ async fn api_remote_list(
     if !is_authenticated(&state, &req) {
         return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
     }
-    let cfg_guard = state.config.lock().unwrap();
-    let Some(c) = &*cfg_guard else {
-        return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}));
+    // Snapshot `enabled` under a short-lived guard, then release it before
+    // taking the DB lock: holding config across the DB lock inverts the order
+    // the claim path uses and deadlocks.
+    let enabled = {
+        let cfg_guard = state.config.lock().unwrap();
+        let Some(c) = &*cfg_guard else {
+            return json_response(StatusCode::FORBIDDEN, json!({"error": "not configured"}));
+        };
+        c.remote_compute.enabled
     };
-    if !c.remote_compute.enabled {
+    if !enabled {
         return json_response(StatusCode::OK, json!({"enabled": false, "jobs": []}));
     }
     let db_guard = state.db.lock().unwrap();
@@ -3357,7 +3382,7 @@ async fn audio_file(
 }
 
 /// Build the router with all routes and middleware.
-fn build_router(state: AppState) -> Router {
+pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/setup", get(setup_get).post(setup_post))
