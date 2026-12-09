@@ -3318,9 +3318,11 @@ async fn cast_to_speaker(
     let client = reqwest::Client::new();
     match upnp::cast(&client, &speaker, &uri, volume).await {
         Ok(()) => json_response(StatusCode::OK, json!({ "ok": true })),
+        // The speaker (or network) rejected the control traffic — that is an
+        // upstream failure, not our own internal error.
         Err(e) => json_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "error": e.to_string() }),
+            StatusCode::BAD_GATEWAY,
+            json!({ "error": format!("speaker rejected cast: {e}") }),
         ),
     }
 }

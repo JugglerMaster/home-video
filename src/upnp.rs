@@ -298,67 +298,107 @@ pub async fn discover_once(client: &Client, store: &SpeakerStore) {
 // UPnP SOAP control
 // ---------------------------------------------------------------------------
 
-fn soap_body(action: &str, args: &str) -> String {
+/// The UPnP service namespaces the actions live in. Sonos validates these
+/// (and the exact argument names from its SCPD), so they must be exact.
+const RENDERING_CONTROL_NS: &str = "urn:schemas-upnp-org:service:RenderingControl:1";
+const AV_TRANSPORT_NS: &str = "urn:schemas-upnp-org:service:AVTransport:1";
+
+fn soap_body(action: &str, ns: &str, args: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
-<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:u="urn:upnpan:1.0">
- <soapenv:Body>
-  <u:{action} xmlns:u="urn:upnpan:1.0">
-   {args}
-  </u:{action}>
- </soapenv:Body>
-</soapenv:Envelope>"#,
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
+ <s:Body>
+  <u:{action} xmlns:u="{ns}">{args}</u:{action}>
+ </s:Body>
+</s:Envelope>"#,
         action = action,
+        ns = ns,
         args = args,
     )
 }
 
-/// Set the volume on a speaker. Must be sent before the URI (some firmware
-/// rejects SetAVTransportURI otherwise).
-async fn set_volume(client: &Client, speaker: &Speaker, volume: u16) -> Result<()> {
-    let body = soap_body("SetVolume", &format!("<Volume>{volume}</Volume>"));
+/// Extract the fault details from a SOAP fault response body, if any, so
+/// cast failures surface something more useful than a bare HTTP status.
+fn fault_detail(text: &str) -> String {
+    let code = xml_field(text, "errorCode");
+    let fault = xml_field(text, "faultstring");
+    match (code, fault) {
+        (Some(c), Some(f)) => format!(" (UPnP error {c}: {f})"),
+        (Some(c), None) => format!(" (UPnP error {c})"),
+        (None, Some(f)) => format!(" ({f})"),
+        (None, None) => String::new(),
+    }
+}
+
+/// POST one SOAP action and require a success response. On failure, include
+/// any SOAP fault detail (errorCode / faultstring) in the error message.
+async fn soap_action(
+    client: &Client,
+    url: &str,
+    action: &str,
+    ns: &str,
+    args: &str,
+) -> Result<()> {
+    let body = soap_body(action, ns, args);
     let r = client
-        .post(&speaker.rendering_control_url)
-        .header("Content-Type", "application/xml; charset=utf-8")
+        .post(url)
+        .header("Content-Type", "text/xml; charset=utf-8")
+        .header("SOAPACTION", format!("\"{ns}#{action}\""))
         .body(body)
         .timeout(Duration::from_secs(10))
         .send()
         .await?;
-    if !r.status().is_success() {
-        return Err(anyhow::anyhow!("SetVolume failed: {}", r.status()));
+    let status = r.status();
+    let text = r.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(anyhow::anyhow!(
+            "{action} failed: {status}{}",
+            fault_detail(&text)
+        ));
     }
     Ok(())
 }
 
 /// Cast the given audio URI to a speaker: set volume, set URI, play.
+///
+/// The argument names must match the device's SCPD exactly (Sonos returns
+/// UPnP error 402 "Invalid Args" otherwise): SetVolume takes
+/// InstanceID/Channel/DesiredVolume, SetAVTransportURI takes
+/// InstanceID/CurrentURI/CurrentURIMetaData, and Play takes InstanceID/Speed.
 pub async fn cast(client: &Client, speaker: &Speaker, uri: &str, volume: u16) -> Result<()> {
-    set_volume(client, speaker, volume).await?;
+    // Set the volume first (some firmware rejects SetAVTransportURI otherwise).
+    soap_action(
+        client,
+        &speaker.rendering_control_url,
+        "SetVolume",
+        RENDERING_CONTROL_NS,
+        &format!(
+            "<InstanceID>0</InstanceID><Channel>Master</Channel><DesiredVolume>{volume}</DesiredVolume>"
+        ),
+    )
+    .await?;
 
     // Point the speaker at the audio.
-    let body = soap_body("SetAVTransportURI", &format!("<URI>{uri}</URI>"));
-    let r = client
-        .post(&speaker.av_transport_url)
-        .header("Content-Type", "application/xml; charset=utf-8")
-        .body(body)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await?;
-    if !r.status().is_success() {
-        return Err(anyhow::anyhow!("SetAVTransportURI failed: {}", r.status()));
-    }
+    soap_action(
+        client,
+        &speaker.av_transport_url,
+        "SetAVTransportURI",
+        AV_TRANSPORT_NS,
+        &format!(
+            "<InstanceID>0</InstanceID><CurrentURI>{uri}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>"
+        ),
+    )
+    .await?;
 
-    // Start playback. Play takes no arguments.
-    let body = soap_body("Play", "");
-    let r = client
-        .post(&speaker.av_transport_url)
-        .header("Content-Type", "application/xml; charset=utf-8")
-        .body(body)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await?;
-    if !r.status().is_success() {
-        return Err(anyhow::anyhow!("Play failed: {}", r.status()));
-    }
+    // Start playback at normal speed.
+    soap_action(
+        client,
+        &speaker.av_transport_url,
+        "Play",
+        AV_TRANSPORT_NS,
+        "<InstanceID>0</InstanceID><Speed>1</Speed>",
+    )
+    .await?;
     Ok(())
 }
 
@@ -571,10 +611,20 @@ mod tests {
 
     #[test]
     fn soap_body_produces_envelope_with_args() {
-        let body = soap_body("SetVolume", "<Volume>42</Volume>");
-        assert!(body.contains("<Volume>42</Volume>"));
+        let body = soap_body("SetVolume", RENDERING_CONTROL_NS, "<DesiredVolume>42</DesiredVolume>");
+        assert!(body.contains("<DesiredVolume>42</DesiredVolume>"));
         assert!(body.contains("<u:SetVolume"));
-        let body = soap_body("Play", "");
+        assert!(body.contains(RENDERING_CONTROL_NS));
+        let body = soap_body("Play", AV_TRANSPORT_NS, "");
         assert!(body.contains("<u:Play"));
+    }
+
+    #[test]
+    fn fault_detail_extracts_error_code_and_string() {
+        let fault = r#"<s:Envelope><s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>402</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>"#;
+        assert_eq!(fault_detail(fault), " (UPnP error 402: UPnPError)");
+        assert_eq!(fault_detail("<html>no fault</html>"), "");
+        let only_code = "<x><errorCode>600</errorCode></x>";
+        assert_eq!(fault_detail(only_code), " (UPnP error 600)");
     }
 }
