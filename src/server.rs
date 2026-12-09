@@ -3316,7 +3316,7 @@ async fn cast_to_speaker(
     let uri = format!("http://{ip}:{}/audio/{video_id}", state.port);
 
     let client = reqwest::Client::new();
-    match upnp::cast(&client, &speaker, &uri, volume).await {
+    match upnp::cast(&client, &speaker, &uri, &video.title, volume).await {
         Ok(()) => json_response(StatusCode::OK, json!({ "ok": true })),
         // The speaker (or network) rejected the control traffic — that is an
         // upstream failure, not our own internal error.

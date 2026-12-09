@@ -359,13 +359,49 @@ async fn soap_action(
     Ok(())
 }
 
+/// XML-escape text for inclusion in a SOAP/DIDL payload.
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Build DIDL-Lite metadata for an audio stream. Sonos derives the MIME type
+/// from the `<res protocolInfo>` here when the URL has no file extension
+/// (a bare URL earns UPnP error 714 "Illegal MIME-Type").
+fn didl_audio_metadata(uri: &str, title: &str) -> String {
+    let title = xml_escape(title);
+    let uri = xml_escape(uri);
+    format!(
+        "&lt;DIDL-Lite xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\" \
+xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\"&gt;\
+&lt;item id=\"0\" parent=\"-1\" restricted=\"0\"&gt;\
+&lt;dc:title&gt;{title}&lt;/dc:title&gt;\
+&lt;upnp:class&gt;object.item.audioItem.musicTrack&lt;/upnp:class&gt;\
+&lt;res protocolInfo=\"http-get:*:audio/mp4:*\"&gt;{uri}&lt;/res&gt;\
+&lt;/item&gt;&lt;/DIDL-Lite&gt;"
+    )
+}
+
 /// Cast the given audio URI to a speaker: set volume, set URI, play.
 ///
 /// The argument names must match the device's SCPD exactly (Sonos returns
 /// UPnP error 402 "Invalid Args" otherwise): SetVolume takes
 /// InstanceID/Channel/DesiredVolume, SetAVTransportURI takes
 /// InstanceID/CurrentURI/CurrentURIMetaData, and Play takes InstanceID/Speed.
-pub async fn cast(client: &Client, speaker: &Speaker, uri: &str, volume: u16) -> Result<()> {
+/// The metadata must carry a DIDL-Lite `<res>` — without it Sonos cannot
+/// derive a MIME type from an extension-less URL and rejects with error 714.
+pub async fn cast(client: &Client, speaker: &Speaker, uri: &str, title: &str, volume: u16) -> Result<()> {
     // Set the volume first (some firmware rejects SetAVTransportURI otherwise).
     soap_action(
         client,
@@ -378,14 +414,16 @@ pub async fn cast(client: &Client, speaker: &Speaker, uri: &str, volume: u16) ->
     )
     .await?;
 
-    // Point the speaker at the audio.
+    // Point the speaker at the audio, with DIDL metadata so the MIME type is
+    // unambiguous.
     soap_action(
         client,
         &speaker.av_transport_url,
         "SetAVTransportURI",
         AV_TRANSPORT_NS,
         &format!(
-            "<InstanceID>0</InstanceID><CurrentURI>{uri}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>"
+            "<InstanceID>0</InstanceID><CurrentURI>{uri}</CurrentURI><CurrentURIMetaData>{}</CurrentURIMetaData>",
+            didl_audio_metadata(uri, title)
         ),
     )
     .await?;
@@ -626,5 +664,21 @@ mod tests {
         assert_eq!(fault_detail("<html>no fault</html>"), "");
         let only_code = "<x><errorCode>600</errorCode></x>";
         assert_eq!(fault_detail(only_code), " (UPnP error 600)");
+    }
+
+    #[test]
+    fn xml_escape_covers_special_chars() {
+        assert_eq!(xml_escape("a & b <c> \"d\" 'e'"), "a &amp; b &lt;c&gt; &quot;d&quot; &apos;e&apos;");
+    }
+
+    #[test]
+    fn didl_metadata_carries_res_and_escapes() {
+        let meta = didl_audio_metadata("http://192.168.1.33:8080/audio/2", "Rock & \"Roll\"");
+        // Sonos needs a <res protocolInfo> to derive the MIME type...
+        assert!(meta.contains("protocolInfo=\"http-get:*:audio/mp4:*\""));
+        assert!(meta.contains("object.item.audioItem.musicTrack"));
+        // ...and everything must be entity-escaped for SOAP embedding.
+        assert!(meta.contains("Rock &amp; &quot;Roll&quot;"));
+        assert!(meta.contains("http://192.168.1.33:8080/audio/2"));
     }
 }

@@ -181,7 +181,7 @@ async fn cast_speaker(args: &[String]) -> anyhow::Result<()> {
     let ip = upnp::resolve_server_ip(&c.upnp.server_ip)?;
     let uri = format!("http://{ip}:{}/audio/{video_id}", c.port);
 
-    upnp::cast(&client, &speaker, &uri, volume).await?;
+    upnp::cast(&client, &speaker, &uri, &video.title, volume).await?;
     println!(
         "Cast video {video_id} ({title}) to {name} at http://{ip}:{port} — volume {volume}",
         title = video.title,
