@@ -388,3 +388,133 @@ fn url_query_param_does_not_match_prefix_keys() {
     let url = "https://www.youtube.com/watch?v=x&index_count=5&x=y";
     assert_eq!(import::url_query_param(url, "index"), None);
 }
+
+// ---------------------------------------------------------------------------
+// Conversion queue: "waiting to convert" status
+// ---------------------------------------------------------------------------
+
+/// Add a queue job in the "converting" state and return its id.
+fn add_converting_job(state: &AppState, title: &str) -> u64 {
+    let mut queue = state.queue.lock().unwrap();
+    let now = "0.0".to_string();
+    queue.add(home_video::queue::Job {
+        id: 0,
+        title: title.to_string(),
+        url: String::new(),
+        source_path: None,
+        video_id: None,
+        status: home_video::queue::JobStatus::Converting,
+        progress_text: None,
+        progress_pct: None,
+        subdir: None,
+        error: None,
+        created_at: now.clone(),
+        updated_at: now,
+    })
+}
+
+fn job_status(state: &AppState, job_id: u64) -> home_video::queue::JobStatus {
+    state
+        .queue
+        .lock()
+        .unwrap()
+        .get(job_id)
+        .expect("job exists")
+        .status
+}
+
+/// Wait until `pred` holds for the job, or fail after ~5s.
+async fn wait_for_job_status(
+    state: &AppState,
+    job_id: u64,
+    pred: impl Fn(&home_video::queue::JobStatus) -> bool,
+) -> bool {
+    for _ in 0..100 {
+        if pred(&job_status(state, job_id)) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    false
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ingest_marks_job_queued_while_semaphore_held() {
+    let dir = temp_dir();
+    let data_dir = dir.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let (db, _db_path) = new_db();
+    let state = make_state(data_dir.clone(), db);
+    let src = make_video(&dir, "src.mp4");
+    let job_id = add_converting_job(&state, "queued test");
+
+    // Hold the (single) conversion permit so ingest blocks before converting.
+    let sem = state.conversion_semaphore.clone();
+    let permit = sem.acquire().await.unwrap();
+
+    let state2 = state.clone();
+    let handle = tokio::spawn(async move {
+        ingest::ingest(&state2, &src, None, None, Some(job_id)).await
+    });
+
+    // While blocked, the job shows as "waiting" (Queued), not "converting".
+    assert!(
+        wait_for_job_status(&state, job_id, |s| *s == home_video::queue::JobStatus::Queued).await,
+        "job never entered Queued while the semaphore was held"
+    );
+
+    // Free the permit — ingest proceeds and flips the job back to Converting.
+    drop(permit);
+    handle.await.expect("task").expect("ingest");
+    assert_eq!(
+        job_status(&state, job_id),
+        home_video::queue::JobStatus::Converting,
+        "job should be Converting again after the permit was acquired"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ingest_aborts_when_job_cancelled_while_queued() {
+    let dir = temp_dir();
+    let data_dir = dir.join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let (db, _db_path) = new_db();
+    let state = make_state(data_dir.clone(), db);
+    let src = make_video(&dir, "src.mp4");
+    let job_id = add_converting_job(&state, "cancelled test");
+
+    let sem = state.conversion_semaphore.clone();
+    let permit = sem.acquire().await.unwrap();
+
+    let state2 = state.clone();
+    let handle = tokio::spawn(async move {
+        ingest::ingest(&state2, &src, None, None, Some(job_id)).await
+    });
+
+    // Wait until the job is queued behind the semaphore…
+    assert!(
+        wait_for_job_status(&state, job_id, |s| *s == home_video::queue::JobStatus::Queued).await,
+        "job never entered Queued while the semaphore was held"
+    );
+
+    // …cancel it, then free the permit: ingest must abort instead of
+    // converting a video the user asked to drop.
+    {
+        let mut queue = state.queue.lock().unwrap();
+        queue.update(job_id, |j| {
+            j.status = home_video::queue::JobStatus::Cancelled;
+        });
+    }
+    drop(permit);
+
+    let result = handle.await.expect("task");
+    assert!(
+        result.is_err(),
+        "ingest should abort for a cancelled job (got {result:?})"
+    );
+    assert_eq!(
+        job_status(&state, job_id),
+        home_video::queue::JobStatus::Cancelled,
+        "cancellation must survive the abort"
+    );
+}

@@ -541,6 +541,39 @@ pub struct IngestOutcome {
 }
 
 /// Ingest a single video file into the app.
+/// Flip a queue job between "converting" and "waiting" while it crosses the
+/// conversion semaphore. `waiting = true` marks the job as queued (it is
+/// about to block on the semaphore); `waiting = false` marks it as actively
+/// converting again (the permit was acquired). Jobs without a queue entry
+/// (folder scans) are unaffected.
+fn set_job_conversion_state(state: &AppState, job_id: Option<u64>, waiting: bool) {
+    let Some(job_id) = job_id else { return };
+    let _ = state.queue.lock().unwrap().update(job_id, |j| {
+        if waiting {
+            if j.status == crate::queue::JobStatus::Converting {
+                j.status = crate::queue::JobStatus::Queued;
+            }
+        } else if j.status == crate::queue::JobStatus::Queued {
+            j.status = crate::queue::JobStatus::Converting;
+        }
+    });
+}
+
+/// True when the queue job for `job_id` was cancelled — e.g. while it waited
+/// for the conversion semaphore. Callers abort instead of doing work the
+/// user asked to drop. Jobs without a queue entry (folder scans) are never
+/// cancelled this way.
+fn job_cancelled(state: &AppState, job_id: Option<u64>) -> bool {
+    let Some(job_id) = job_id else { return false };
+    state
+        .queue
+        .lock()
+        .unwrap()
+        .get(job_id)
+        .map(|j| j.status == crate::queue::JobStatus::Cancelled)
+        .unwrap_or(false)
+}
+
 pub async fn ingest(
     state: &AppState,
     path: &Path,
@@ -724,11 +757,20 @@ pub async fn ingest(
     }
 
     // Serialize conversion (ffmpeg + thumbnail + audio pre-bake) so 2+ at a
-    // time doesn't overwhelm the box; downloads still run concurrently.
+    // time doesn't overwhelm the box; downloads still run concurrently. While
+    // this job waits for the (single) permit it shows as "waiting to convert".
+    set_job_conversion_state(state, job_id, true);
     let _conversion_permit = match state.conversion_semaphore.acquire().await {
         Ok(p) => Some(p),
         Err(_) => return Ok(None), // semaphore closed: video is not processable
     };
+    set_job_conversion_state(state, job_id, false);
+
+    // The job may have been cancelled while it waited for the permit — stop
+    // instead of converting a video the user asked to drop.
+    if job_cancelled(state, job_id) {
+        return Err(anyhow::anyhow!("job cancelled while queued for conversion"));
+    }
 
     // Process (best-effort: a single bad file must not abort the scan; a
     // video that fails to become playable is still indexed and flagged).
@@ -998,10 +1040,19 @@ pub async fn retry_conversion(
         }));
     }
 
+    // Same as the ingest path: show "waiting to convert" while blocked on
+    // the (single) conversion permit.
+    set_job_conversion_state(state, job_id, true);
     let _conversion_permit = match state.conversion_semaphore.acquire().await {
         Ok(p) => Some(p),
         Err(_) => return Err(anyhow::anyhow!("conversion semaphore closed")),
     };
+    set_job_conversion_state(state, job_id, false);
+
+    // Bail out if the user cancelled the retry while it was queued.
+    if job_cancelled(state, job_id) {
+        return Err(anyhow::anyhow!("job cancelled while queued for conversion"));
+    }
 
     let data_dir = PathBuf::from(&data_dir);
     let hls_dir = data_dir.join("hls").join(video_id.to_string());

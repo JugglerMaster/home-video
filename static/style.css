@@ -166,6 +166,7 @@ h3 { margin-top: 1.5rem; }
     align-self: flex-start;
 }
 .cq-inflight { background: #e0f0ff; color: #1d5fa3; }
+.cq-waiting { background: #ffe4cc; color: #a05a1f; }
 .cq-done { background: #d8f5d8; color: #1d6b1d; }
 .cq-failed { background: #ffd8d8; color: #9b1216; }
 .cq-progress {
@@ -455,6 +456,9 @@ h3 { margin-top: 1.5rem; }
 .banner .queue-inflight {
     color: #ffd27a;
 }
+.banner .queue-waiting {
+    color: #ffab66;
+}
 .banner .queue-failed-head {
     color: #ff9c9c;
     font-weight: 600;
@@ -714,6 +718,16 @@ footer {
 }
 .import-modal-panel h3 { margin: 0 0 10px; font-size: 1.05rem; }
 .import-modal-panel p { margin: 0 0 18px; color: var(--muted); font-size: 0.9rem; }
+.import-skip-dups {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: -8px 0 18px;
+    font-size: 0.9rem;
+    cursor: pointer;
+    color: var(--fg);
+}
+.import-skip-dups input { accent-color: var(--accent); cursor: pointer; }
 .import-modal-actions { display: flex; flex-direction: column; gap: 8px; }
 .import-modal-actions button {
     padding: 10px 14px;

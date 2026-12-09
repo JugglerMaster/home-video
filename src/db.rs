@@ -235,6 +235,11 @@ impl Db {
         // nest via folders.parent_id (NULL = top level).
         self.add_column_if_missing("videos", "folder_id", "INTEGER")?;
         self.add_column_if_missing("folders", "parent_id", "INTEGER")?;
+        // YouTube dedupe: the id a video was imported from. The content
+        // fingerprint includes the file mtime, so it cannot recognise a
+        // re-downloaded copy — this id can (used by playlist imports to
+        // skip videos already in the library before downloading).
+        self.add_column_if_missing("videos", "youtube_id", "TEXT")?;
         // Legacy: the old collections feature was replaced by folders.
         self.conn.execute("DROP TABLE IF EXISTS collection_items", [])?;
         self.conn.execute("DROP TABLE IF EXISTS collections", [])?;
@@ -244,6 +249,7 @@ impl Db {
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_conversion_jobs_expires ON conversion_jobs(lease_expires_at)", [])?;
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_favorite ON videos(favorite)", [])?;
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_folder ON videos(folder_id)", [])?;
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_videos_youtube_id ON videos(youtube_id)", [])?;
         // Notifications: one row per video (or per orphan job) so dismissal is
         // persisted server-side and both notification surfaces load the same
         // list. Partial unique indexes on video_id / job_id keep the rows
@@ -852,6 +858,29 @@ impl Db {
             Ok(id) => Ok(Some(id)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(anyhow::anyhow!("find_by_fingerprint: {e}")),
+        }
+    }
+
+    /// Record the YouTube video id a video was imported from, so future
+    /// imports can recognise it before downloading (the fingerprint includes
+    /// the file mtime and cannot match a re-downloaded copy).
+    pub fn set_youtube_id(&self, video_id: u64, youtube_id: &str) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE videos SET youtube_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![youtube_id, now(), video_id],
+        )?;
+        Ok(())
+    }
+
+    /// The video id this YouTube video was already imported as, if any —
+    /// the pre-download dedupe check for playlist imports.
+    pub fn find_video_by_youtube_id(&self, youtube_id: &str) -> anyhow::Result<Option<u64>> {
+        let mut stmt =
+            self.conn.prepare("SELECT id FROM videos WHERE youtube_id = ?1 LIMIT 1")?;
+        match stmt.query_row(params![youtube_id], |row| row.get::<_, u64>(0)) {
+            Ok(id) => Ok(Some(id)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(anyhow::anyhow!("find_video_by_youtube_id: {e}")),
         }
     }
 
@@ -1641,6 +1670,19 @@ mod tests {
         let id = db.insert_video(&sample_video("Alpha", "fp-a")).unwrap();
         assert_eq!(db.find_by_fingerprint("fp-a").unwrap(), Some(id));
         assert!(db.find_by_fingerprint("fp-no").unwrap().is_none());
+    }
+
+    #[test]
+    fn youtube_id_roundtrips_and_follows_video_deletion() {
+        let (db, _dir) = make_db();
+        let id = db.insert_video(&sample_video("Alpha", "fp-a")).unwrap();
+        // Not in the library yet.
+        assert!(db.find_video_by_youtube_id("abc123").unwrap().is_none());
+        db.set_youtube_id(id, "abc123").unwrap();
+        assert_eq!(db.find_video_by_youtube_id("abc123").unwrap(), Some(id));
+        // Deleting the video also removes its dedupe record.
+        db.delete_video(id).unwrap();
+        assert!(db.find_video_by_youtube_id("abc123").unwrap().is_none());
     }
 
     #[test]

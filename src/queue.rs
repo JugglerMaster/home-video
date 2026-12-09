@@ -16,6 +16,10 @@ pub enum JobStatus {
     Downloading,
     /// The file has been downloaded and the ingest pipeline is converting it.
     Converting,
+    /// Queued for conversion but not converting yet — waiting for a free
+    /// local conversion slot (the semaphore serializes ffmpeg work) or for a
+    /// remote worker to claim the job.
+    Queued,
     /// Download or conversion failed; surfaced with a retry button.
     Failed,
     /// Fully converted and the source file was deleted.
@@ -30,10 +34,20 @@ impl JobStatus {
         match self {
             JobStatus::Downloading => "downloading",
             JobStatus::Converting => "converting",
+            JobStatus::Queued => "waiting",
             JobStatus::Failed => "failed",
             JobStatus::Done => "done",
             JobStatus::Cancelled => "cancelled",
         }
+    }
+
+    /// Whether this status means the job is still in flight (downloading,
+    /// converting, or waiting for a conversion slot).
+    pub fn is_inflight(&self) -> bool {
+        matches!(
+            self,
+            JobStatus::Downloading | JobStatus::Converting | JobStatus::Queued
+        )
     }
 }
 
@@ -135,4 +149,24 @@ fn now_utc() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap();
     format!("{}.{}", t.as_secs(), t.subsec_millis())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_status_has_waiting_label() {
+        assert_eq!(JobStatus::Queued.label(), "waiting");
+    }
+
+    #[test]
+    fn inflight_statuses_include_queued() {
+        assert!(JobStatus::Downloading.is_inflight());
+        assert!(JobStatus::Converting.is_inflight());
+        assert!(JobStatus::Queued.is_inflight());
+        assert!(!JobStatus::Done.is_inflight());
+        assert!(!JobStatus::Failed.is_inflight());
+        assert!(!JobStatus::Cancelled.is_inflight());
+    }
 }

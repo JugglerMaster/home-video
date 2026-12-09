@@ -1094,8 +1094,10 @@ async fn retry_conversion_post(
         q.push(entry.clone());
     }
 
-    // Track the retry in the conversion queue so the queue page shows
-    // "converting" with live progress while it runs.
+    // Track the retry in the conversion queue so the queue page shows live
+    // progress while it runs. It starts as "waiting" — the conversion only
+    // begins once the remote worker claims it or the local conversion
+    // semaphore is free.
     let job_id = {
         let mut queue = state.queue.lock().unwrap();
         let now = format!("{}.{:03}", std::time::SystemTime::now()
@@ -1112,7 +1114,7 @@ async fn retry_conversion_post(
             url: "".to_string(),
             source_path: None,
             video_id: Some(id),
-            status: queue::JobStatus::Converting,
+            status: queue::JobStatus::Queued,
             progress_text: None,
             progress_pct: None,
             subdir: None,
@@ -1394,6 +1396,10 @@ struct ImportRequest {
     /// requests a preview (409) — the client re-sends with this set.
     #[serde(default)]
     pub mode: Option<String>,
+    /// When true, entries whose YouTube video is already in the library are
+    /// skipped before download instead of being queued.
+    #[serde(default)]
+    pub skip_duplicates: bool,
 }
 
 /// GET /api/queue/jobs → list the in-memory YouTube import job queue.
@@ -1448,8 +1454,8 @@ async fn list_import_jobs(
         let remote_job = {
             let db_guard = state.db.lock().unwrap();
             match &*db_guard {
-                Some(db) => db.get_active_conversion_job(v.id).is_some(),
-                None => false,
+                Some(db) => db.get_active_conversion_job(v.id),
+                None => None,
             }
         };
 
@@ -1463,9 +1469,18 @@ async fn list_import_jobs(
 
         let (status, pct, progress_text, error) = if let Some(j) = job {
             live_matched.insert(j.id);
-            (j.status.label().to_string(), j.progress_pct, j.progress_text.clone(), j.error.clone())
-        } else if remote_job {
-            ("converting".to_string(), None, None, None)
+            // Same overlay as /api/notifications: for jobs deferred to remote
+            // the DB job is the source of truth (pending = waiting for a
+            // worker to claim, leased = actively converting).
+            let status = match &remote_job {
+                Some(rj) if rj.status == "leased" => "converting".to_string(),
+                Some(_) => "waiting".to_string(),
+                None => j.status.label().to_string(),
+            };
+            (status, j.progress_pct, j.progress_text.clone(), j.error.clone())
+        } else if let Some(rj) = remote_job {
+            let status = if rj.status == "leased" { "converting" } else { "waiting" };
+            (status.to_string(), None, None, None)
         } else if !playable && source_exists {
             ("failed".to_string(), None, None, Some("conversion failed".to_string()))
         } else {
@@ -1779,11 +1794,12 @@ async fn import_post(State(state): State<AppState>, req: Request<Body>) -> Respo
     if url.is_empty() {
         return json_response(StatusCode::BAD_REQUEST, json!({"error": "url is required"}));
     }
-    match import::import(&state, &url, body.mode.as_deref()).await {
+    match import::import(&state, &url, body.mode.as_deref(), body.skip_duplicates).await {
         Ok(import::ImportOutcome::Preview {
             playlist_title,
             count,
             video_title,
+            duplicates,
         }) => json_response(
             StatusCode::CONFLICT,
             json!({
@@ -1791,6 +1807,7 @@ async fn import_post(State(state): State<AppState>, req: Request<Body>) -> Respo
                 "playlist_title": playlist_title,
                 "count": count,
                 "video_title": video_title,
+                "duplicates": duplicates,
             }),
         ),
         Ok(import::ImportOutcome::Queued(result)) => json_response(
@@ -1799,6 +1816,7 @@ async fn import_post(State(state): State<AppState>, req: Request<Body>) -> Respo
                 "jobs": result.jobs,
                 "expected": result.expected,
                 "playlist_title": result.playlist_title,
+                "skipped": result.skipped,
             }),
         ),
         Err(e) => json_response(
@@ -2816,7 +2834,7 @@ fn ensure_notification_rows(state: &AppState) {
         .unwrap()
         .list()
         .iter()
-        .filter(|j| matches!(j.status, queue::JobStatus::Downloading | queue::JobStatus::Converting))
+        .filter(|j| j.status.is_inflight())
         .filter_map(|j| j.video_id)
         .collect();
 
@@ -2899,7 +2917,7 @@ async fn list_notifications(State(state): State<AppState>, _req: Request<Body>) 
     let live_jobs: Vec<queue::Job> = state.queue.lock().unwrap().list();
     let inflight_jobs: Vec<&queue::Job> = live_jobs
         .iter()
-        .filter(|j| j.status == queue::JobStatus::Downloading || j.status == queue::JobStatus::Converting)
+        .filter(|j| j.status.is_inflight())
         .collect();
 
     // Active remote conversion jobs. Jobs deferred to remote report worker
@@ -2983,11 +3001,18 @@ async fn list_notifications(State(state): State<AppState>, _req: Request<Body>) 
         .map(|j| {
             let video_id = j.video_id;
             let source_exists = j.source_path.as_ref().map(|p| p.exists()).unwrap_or(false);
-            let status = (*j).status.label().to_string();
             // For jobs deferred to remote, surface the worker's progress and
             // flag the row as remote (the in-memory entry's own progress is
-            // stale until /complete finishes the job).
+            // stale until /complete finishes the job). The DB job is the
+            // source of truth for the display status: pending means no worker
+            // has claimed it yet ("waiting to convert"), leased means the
+            // worker is actively converting.
             let remote_job = video_id.and_then(|vid| remote_by_video.get(&vid));
+            let status = match remote_job {
+                Some(rj) if rj.status == "leased" => "converting".to_string(),
+                Some(_) => "waiting".to_string(),
+                None => (*j).status.label().to_string(),
+            };
             let progress_text = remote_job
                 .and_then(|rj| rj.progress_text.clone())
                 .or_else(|| j.progress_text.clone());
@@ -3022,13 +3047,15 @@ async fn list_notifications(State(state): State<AppState>, _req: Request<Body>) 
             continue;
         }
         let vid = rj.video_id;
+        // Pending = waiting for a worker to claim; leased = actively converting.
+        let status = if rj.status == "leased" { "converting" } else { "waiting" };
         inflight_list.push(json!({
             "id": rj.id,
             "video_id": vid,
             "title": title_by_video.get(&vid).cloned().unwrap_or_default(),
             "url": serde_json::Value::Null,
             "source_exists": true,
-            "status": "converting",
+            "status": status,
             "progress_text": rj.progress_text,
             "progress_pct": rj.progress_pct,
             "error": rj.error,

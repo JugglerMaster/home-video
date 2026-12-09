@@ -10,6 +10,7 @@
 // The user pastes a link (mobile or desktop); yt-dlp parses both natively,
 // so the URL is passed through unchanged.
 
+use crate::db::Db;
 use crate::ingest::ingest;
 use crate::queue::{Job, JobStatus, Store};
 use crate::cancel;
@@ -32,6 +33,9 @@ pub struct ImportResult {
     pub expected: usize,
     /// The playlist title, if this was a playlist import.
     pub playlist_title: Option<String>,
+    /// Entries skipped before download because they were already in the
+    /// library (only when the caller asked to skip duplicates).
+    pub skipped: usize,
 }
 
 /// Video file extensions we accept as downloaded media.
@@ -286,6 +290,36 @@ async fn yt_download_file(
 struct VideoEntry {
     url: String,
     title: String,
+    /// The YouTube video id from the dump, when present — the stable
+    /// identity used to dedupe against the library before downloading.
+    youtube_id: Option<String>,
+}
+
+/// Is this entry's YouTube video already in the library? Entries without a
+/// YouTube id (yt-dlp returned none) are never treated as duplicates.
+fn entry_in_library(db: &Db, entry: &VideoEntry) -> bool {
+    match entry.youtube_id.as_deref() {
+        Some(yt_id) => db
+            .find_video_by_youtube_id(yt_id)
+            .map(|found| found.is_some())
+            .unwrap_or(false),
+        None => false,
+    }
+}
+
+/// How many of the dumped entries are already in the library (by YouTube id).
+fn count_entries_in_library(db: &Db, entries: &[VideoEntry]) -> usize {
+    entries.iter().filter(|e| entry_in_library(db, e)).count()
+}
+
+/// Record the YouTube id on a freshly ingested video row so future imports
+/// can skip it. Best-effort — a failure here must not fail the import.
+fn record_youtube_id(state: &AppState, video_id: u64, youtube_id: Option<&str>) {
+    let Some(yt_id) = youtube_id else { return };
+    let db_guard = state.db.lock().unwrap();
+    if let Some(db) = db_guard.as_ref() {
+        let _ = db.set_youtube_id(video_id, yt_id);
+    }
 }
 
 /// Outcome of an import request — either a preview (playlist not yet confirmed)
@@ -298,6 +332,9 @@ pub enum ImportOutcome {
         /// Title of the specific video the URL points at (for `?v=X&list=Y`
         /// share links) — lets the confirmation modal offer "just this video".
         video_title: Option<String>,
+        /// How many of the entries are already in the library (by YouTube
+        /// id) — lets the confirmation modal offer to skip them.
+        duplicates: usize,
     },
     /// Jobs were created and are running in the background.
     Queued(ImportResult),
@@ -311,7 +348,14 @@ pub enum ImportOutcome {
 ///   video for `?v=X&list=Y&index=N`, else the playlist's first entry)
 /// - `Some("whole")` → queue every entry of the playlist (no confirmation)
 /// - anything else → same as "whole"
-pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<ImportOutcome> {
+/// `skip_duplicates` drops entries whose YouTube id is already in the
+/// library before any download starts.
+pub async fn import(
+    state: &AppState,
+    url: &str,
+    mode: Option<&str>,
+    skip_duplicates: bool,
+) -> Result<ImportOutcome> {
     // Ensure the download dir exists.
     let youtube_download_dir = {
         let cfg = state.config.lock().unwrap();
@@ -360,13 +404,30 @@ pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<I
         } else {
             format!("https://www.youtube.com/watch?v={id}")
         };
-        entries.push(VideoEntry { url: video_url, title });
+        entries.push(VideoEntry {
+            url: video_url,
+            title,
+            youtube_id: if id.is_empty() { None } else { Some(id) },
+        });
     }
 
     // Bail out with a proper error if nothing came back from yt-dlp.
     if entries.is_empty() {
         return Err(anyhow::anyhow!("yt-dlp returned no videos"));
     }
+
+    // How many dumped entries are already in the library (by YouTube id)?
+    // Feeds the preview (so the confirmation modal can offer to skip them)
+    // and the pre-download skip filter below. The content fingerprint used
+    // at ingest includes the file mtime, so it cannot recognise a
+    // re-downloaded copy — the YouTube id can.
+    let in_library_count = {
+        let db_guard = state.db.lock().unwrap();
+        match db_guard.as_ref() {
+            Some(db) => count_entries_in_library(db, &entries),
+            None => 0,
+        }
+    };
 
     // Preview gate: every playlist URL requires explicit confirmation — the
     // user shouldn't be queued into dozens of downloads without seeing the
@@ -378,6 +439,7 @@ pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<I
             playlist_title: playlist_title.clone(),
             count: entries.len(),
             video_title: pointed_video_title(url, &entries),
+            duplicates: in_library_count,
         });
     }
 
@@ -387,6 +449,36 @@ pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<I
     if mode == Some("first") {
         let first = entries.first().cloned().unwrap();
         entries = vec![first];
+    }
+
+    // Skip-duplicates: drop entries already in the library before any
+    // download starts — no job, no network traffic for them.
+    let skipped = if skip_duplicates {
+        let kept: Vec<VideoEntry> = {
+            let db_guard = state.db.lock().unwrap();
+            match db_guard.as_ref() {
+                Some(db) => entries
+                    .iter()
+                    .filter(|e| !entry_in_library(db, e))
+                    .cloned()
+                    .collect(),
+                None => entries.clone(),
+            }
+        };
+        let n = entries.len() - kept.len();
+        entries = kept;
+        n
+    } else {
+        0
+    };
+    if entries.is_empty() {
+        // Everything was already in the library — nothing to queue.
+        return Ok(ImportOutcome::Queued(ImportResult {
+            jobs: Vec::new(),
+            expected: 0,
+            playlist_title,
+            skipped,
+        }));
     }
 
     // A per-import subdirectory so downloaded files don't collide across imports.
@@ -552,8 +644,13 @@ pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<I
                     // over (it sets video_id, status Done, and removes the
                     // source file).
                     eprintln!("import job {job_id}: deferred to remote worker — video id {}", outcome.video_id);
-                    // Record the video id on the queue job so the UI can join
-                    // it to the remote conversion job (badge + progress overlay).
+                    // Record the YouTube id for dedupe + join the job to the
+                    // remote conversion job (badge + progress overlay).
+                    record_youtube_id(
+                        &state_bg,
+                        outcome.video_id,
+                        entry.youtube_id.as_deref(),
+                    );
                     let vid = outcome.video_id;
                     let _ = state_bg.queue.lock().unwrap().update(job_id, |j| {
                         if j.status == JobStatus::Cancelled { return; }
@@ -564,6 +661,13 @@ pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<I
                     if outcome.playable {
                         // Success — delete the source file and finish the job.
                         eprintln!("import job {job_id}: conversion done — video id {}", outcome.video_id);
+                        // Record the YouTube id so future imports skip this
+                        // video (dedupe before download).
+                        record_youtube_id(
+                            &state_bg,
+                            outcome.video_id,
+                            entry.youtube_id.as_deref(),
+                        );
                         ingested_ids.push(outcome.video_id);
                         let _ = std::fs::remove_file(source_path.as_path());
                         let mut queue = state_bg.queue.lock().unwrap();
@@ -633,6 +737,7 @@ pub async fn import(state: &AppState, url: &str, mode: Option<&str>) -> Result<I
         jobs: job_ids,
         expected: entries.len(),
         playlist_title,
+        skipped,
     }))
 }
 
@@ -841,6 +946,13 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
         Ok(Some(outcome)) if outcome.deferred => {
             // Remote compute claimed it — leave the job in Converting state.
             eprintln!("retry job {job_id}: deferred to remote worker — video id {}", outcome.video_id);
+            // Record the YouTube id for dedupe + join the job to the remote
+            // conversion job (badge + progress overlay).
+            record_youtube_id(
+                &state,
+                outcome.video_id,
+                url_query_param(&video_url, "v").as_deref(),
+            );
             // Record the video id on the queue job so the UI can join it to
             // the remote conversion job (badge + progress overlay).
             let vid = outcome.video_id;
@@ -852,6 +964,13 @@ pub async fn retry(state: &AppState, job_id: u64) -> Result<()> {
         Ok(Some(outcome)) => {
             if outcome.playable {
                 eprintln!("retry job {job_id}: conversion done — video id {}", outcome.video_id);
+                // Record the YouTube id so future imports skip this video
+                // (dedupe before download).
+                record_youtube_id(
+                    &state,
+                    outcome.video_id,
+                    url_query_param(&video_url, "v").as_deref(),
+                );
                 let _ = std::fs::remove_file(source_path.as_path());
                 let mut queue = state.queue.lock().unwrap();
                 let _ = queue.update(job_id, |j| {
@@ -975,10 +1094,12 @@ mod playlist_gate_tests {
             VideoEntry {
                 url: "https://www.youtube.com/watch?v=aaa".to_string(),
                 title: "First".to_string(),
+                youtube_id: Some("aaa".to_string()),
             },
             VideoEntry {
                 url: "https://www.youtube.com/watch?v=WIF0y_71o-o".to_string(),
                 title: "Target".to_string(),
+                youtube_id: Some("WIF0y_71o-o".to_string()),
             },
         ];
         assert_eq!(
@@ -995,5 +1116,91 @@ mod playlist_gate_tests {
             pointed_video_title("https://www.youtube.com/watch?v=zzz&list=PL", &entries),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod dedupe_tests {
+    use super::*;
+
+    fn entry(youtube_id: Option<&str>) -> VideoEntry {
+        VideoEntry {
+            url: match youtube_id {
+                Some(id) => format!("https://www.youtube.com/watch?v={id}"),
+                None => "https://www.youtube.com/playlist?list=PL".to_string(),
+            },
+            title: "t".to_string(),
+            youtube_id: youtube_id.map(|s| s.to_string()),
+        }
+    }
+
+    fn make_db() -> (Db, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let db = Db::new(&path).unwrap();
+        db.create_schema().unwrap();
+        (db, dir)
+    }
+
+    fn insert_video(db: &Db, fingerprint: &str) -> u64 {
+        db.insert_video(&crate::db::Video {
+            id: 0,
+            fingerprint: fingerprint.to_string(),
+            path: format!("/x/{fingerprint}.mp4"),
+            title: fingerprint.to_string(),
+            description: String::new(),
+            tags: String::new(),
+            duration: 1.0,
+            resolution: "1x1".to_string(),
+            codec: "h264".to_string(),
+            size: 1,
+            bitrate: 1,
+            created_at: "0".to_string(),
+            updated_at: "0".to_string(),
+            hls_m3u8: String::new(),
+            thumbnail_path: String::new(),
+            playback_position: 0.0,
+            favorite: false,
+            audio_path: String::new(),
+            folder_id: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn entries_without_youtube_id_are_never_duplicates() {
+        let (db, _dir) = make_db();
+        // A video row exists, but the entry has no id — no match possible.
+        let vid = insert_video(&db, "fp-a");
+        db.set_youtube_id(vid, "known").unwrap();
+        assert!(!entry_in_library(&db, &entry(None)));
+        assert_eq!(count_entries_in_library(&db, &[entry(None)]), 0);
+    }
+
+    #[test]
+    fn counts_only_entries_whose_youtube_id_is_in_the_library() {
+        let (db, _dir) = make_db();
+        let vid = insert_video(&db, "fp-a");
+        db.set_youtube_id(vid, "dup").unwrap();
+
+        let entries = vec![
+            entry(Some("dup")),  // in the library
+            entry(Some("new")),  // not yet
+            entry(None),         // no id
+            entry(Some("dup2")), // imported since? no — not recorded
+        ];
+        assert_eq!(count_entries_in_library(&db, &entries), 1);
+        assert!(entry_in_library(&db, &entry(Some("dup"))));
+        assert!(!entry_in_library(&db, &entry(Some("new"))));
+    }
+
+    #[test]
+    fn deleted_videos_stop_counting_as_duplicates() {
+        let (db, _dir) = make_db();
+        let vid = insert_video(&db, "fp-a");
+        db.set_youtube_id(vid, "dup").unwrap();
+        assert!(entry_in_library(&db, &entry(Some("dup"))));
+        db.delete_video(vid).unwrap();
+        assert!(!entry_in_library(&db, &entry(Some("dup"))));
     }
 }

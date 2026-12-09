@@ -570,6 +570,7 @@ function renderConversionQueue(inFlight, notifications) {
         const status = (item.status || "unknown").toLowerCase();
         const isDownloading = status === "downloading";
         const isConverting = status === "converting";
+        const isWaiting = status === "waiting";
         const isFailed = item.kind === "failed" || (status === "failed");
         const isCancelled = item.kind === "cancelled" || (status === "cancelled");
         const isDone = item.kind === "done" || (status === "done");
@@ -580,16 +581,18 @@ function renderConversionQueue(inFlight, notifications) {
 
         const phase = isCancelled
             ? "Cancelled"
-            : isDownloading
-                ? (pct === null ? "Downloading…" : "Downloading " + pct + "%")
-                : isConverting
-                    ? (pct === null ? "Converting…" : "Converting " + pct + "%")
-                    : isDone
-                        ? "Done"
-                        : isFailed
-                            ? "Failed"
-                            : status;
-        const phaseColor = isDoneKind ? "done" : (isFailed ? "failed" : (isCancelled ? "cancelled" : (isInflight ? "inflight" : "unknown")));
+            : isWaiting
+                ? "Waiting to convert"
+                : isDownloading
+                    ? (pct === null ? "Downloading…" : "Downloading " + pct + "%")
+                    : isConverting
+                        ? (pct === null ? "Converting…" : "Converting " + pct + "%")
+                        : isDone
+                            ? "Done"
+                            : isFailed
+                                ? "Failed"
+                                : status;
+        const phaseColor = isDoneKind ? "done" : (isFailed ? "failed" : (isCancelled ? "cancelled" : (isWaiting ? "waiting" : (isInflight ? "inflight" : "unknown"))));
 
         // Retry — only for failed/cancelled rows, with a Retry button.
         const hasRetry = (item.video_id && item.video_id > 0) || (item.job_id && item.job_id > 0);
@@ -747,7 +750,9 @@ setInterval(function () {
     let live = false;
     active.forEach(function (li) {
         const sel = li.querySelector(".cq-status");
-        if (sel && (sel.classList.contains("cq-inflight"))) live = true;
+        // Waiting rows count as live too — they transition to "converting"
+        // once a worker claims them or the conversion slot frees up.
+        if (sel && (sel.classList.contains("cq-inflight") || sel.classList.contains("cq-waiting"))) live = true;
     });
     if (live) {
         loadConversionQueue();
@@ -1814,10 +1819,20 @@ function pollConversions() {
         });
 
         const parts = [];
-        if (inFlight.length > 0) {
-            const titles = inFlight.slice(0, 5).map(function (i) { return esc(i.title || "(untitled)"); }).join(", ");
-            const extra = inFlight.length > 5 ? " + " + (inFlight.length - 5) + " more" : "";
-            parts.push("<div class='queue-line'><span class='queue-inflight'>Converting " + inFlight.length + " video(s): " + titles + extra + "</span></div>");
+        // Split in-flight work into what is actively running and what is
+        // queued ("waiting to convert") so the banner stays accurate.
+        const waiting = inFlight.filter(function (i) { return i.status === "waiting"; });
+        const active = inFlight.filter(function (i) { return i.status !== "waiting"; });
+        function inflightLine(cls, verb, list) {
+            const titles = list.slice(0, 5).map(function (i) { return esc(i.title || "(untitled)"); }).join(", ");
+            const extra = list.length > 5 ? " + " + (list.length - 5) + " more" : "";
+            return "<div class='queue-line'><span class='" + cls + "'>" + verb + " " + list.length + " video(s): " + titles + extra + "</span></div>";
+        }
+        if (active.length > 0) {
+            parts.push(inflightLine("queue-inflight", "Converting", active));
+        }
+        if (waiting.length > 0) {
+            parts.push(inflightLine("queue-waiting", "Waiting to convert", waiting));
         }
         if (failed.length > 0) {
             parts.push("<div class='queue-line queue-failed-head'>Failed / cancelled conversion" + (failed.length > 1 ? " (" + failed.length + ")" : "") + ":</div>");
@@ -2029,7 +2044,7 @@ function init() {
     // video), and "cancel" queues nothing. The server returns 409 when called
     // without a mode (any URL with list=); the modal below lets the user pick
     // one, then we POST the URL with the chosen mode.
-    function queueImport(url, mode, btn, msgEl) {
+    function queueImport(url, mode, btn, msgEl, skipDuplicates) {
         btn.textContent = "Importing\u2026";
         btn.disabled = true;
         msgEl.textContent = "";
@@ -2037,7 +2052,7 @@ function init() {
         fetch("/api/import", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ url, mode: mode })
+            body: JSON.stringify({ url, mode: mode, skip_duplicates: skipDuplicates === true })
         }).then(function (r) {
             if (r.status === 409) {
                 // No mode chosen — show the picker modal and re-POST with the
@@ -2047,11 +2062,12 @@ function init() {
                     const title = (j.playlist_title || "this playlist").trim();
                     const count = (j.count || 0);
                     const videoTitle = (j.video_title || "").trim();
-                    return openImportPlaylistModal(title, count, videoTitle).then(function (mode2) {
-                        if (mode2 === "cancel") {
+                    const duplicates = (j.duplicates || 0);
+                    return openImportPlaylistModal(title, count, videoTitle, duplicates).then(function (choice) {
+                        if (choice.mode === "cancel") {
                             throw new Error("Cancelled.");
                         }
-                        return queueImport(url, mode2, btn, msgEl);
+                        return queueImport(url, choice.mode, btn, msgEl, choice.skipDuplicates);
                     });
                 });
             }
@@ -2064,7 +2080,15 @@ function init() {
         }).then(function (j) {
             if (!j || typeof j !== "object") return;
             const n = (j.jobs || []).length;
-            msgEl.textContent = n > 0 ? "Added to the queue (" + n + " video(s))." : "No videos returned.";
+            const skipped = j.skipped || 0;
+            if (n > 0) {
+                msgEl.textContent = "Added to the queue (" + n + " video(s))." +
+                    (skipped > 0 ? " " + skipped + " already in library \u2014 skipped." : "");
+            } else if (skipped > 0) {
+                msgEl.textContent = "All " + skipped + " video(s) are already in your library \u2014 nothing to download.";
+            } else {
+                msgEl.textContent = "No videos returned.";
+            }
             msgEl.className = "success";
             document.getElementById("youtube-url").value = "";
             renderLibrary();
@@ -2083,26 +2107,39 @@ function init() {
         });
     }
 
-    function openImportPlaylistModal(title, count, videoTitle) {
+    function openImportPlaylistModal(title, count, videoTitle, duplicates) {
         return new Promise(function (resolve) {
             const modal = document.getElementById("import-modal");
             const body = document.getElementById("import-modal-body");
             const wholeBtn = document.getElementById("import-whole-btn");
             const firstBtn = document.getElementById("import-first-btn");
             const cancelBtn = document.getElementById("import-cancel-btn");
+            const skipCb = document.getElementById("import-skip-dups");
+            const skipLabel = document.getElementById("import-skip-dups-label");
+            const dupCount = duplicates || 0;
             modal.style.display = "flex";
             document.getElementById("import-modal-title").textContent =
                 "Import \u201c" + title + "\u201d?";
+            // Skip-duplicates checkbox: checked by default; the label names
+            // how many entries are already in the library when known.
+            skipCb.checked = true;
+            skipLabel.textContent = dupCount > 0
+                ? "Skip " + dupCount + " video(s) already in my library"
+                : "Skip videos already in my library";
             if (videoTitle) {
                 // Share link pointing at one video inside the playlist — name
                 // that video and make "just this one" an explicit choice.
                 body.textContent =
                     "This link points at \u201c" + videoTitle + "\u201d inside this " +
-                    count + "-video playlist. Choose how to import — downloads and conversion run in the background.";
+                    count + "-video playlist." +
+                    (dupCount > 0 ? " " + dupCount + " already in your library." : "") +
+                    " Choose how to import — downloads and conversion run in the background.";
                 firstBtn.textContent = "Just this video";
             } else {
                 body.textContent =
-                    count + " videos in this playlist. Choose how to import — downloads and conversion run in the background.";
+                    count + " videos in this playlist." +
+                    (dupCount > 0 ? " " + dupCount + " already in your library." : "") +
+                    " Choose how to import — downloads and conversion run in the background.";
                 firstBtn.textContent = "Import only first video";
             }
             function close(mode) {
@@ -2110,7 +2147,7 @@ function init() {
                 wholeBtn.onclick = null;
                 firstBtn.onclick = null;
                 cancelBtn.onclick = null;
-                resolve(mode);
+                resolve({ mode: mode, skipDuplicates: skipCb.checked });
             }
             wholeBtn.onclick = function () { close("whole"); };
             firstBtn.onclick = function () { close("first"); };
@@ -2185,6 +2222,25 @@ function init() {
         // Don't trigger shortcuts when typing in an input.
         const tag = e.target.tagName;
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+        // F11 toggles fullscreen on the active player view — handled before
+        // the video-view gate below so it also works in the playback view.
+        // preventDefault suppresses the browser's native fullscreen (Chrome
+        // fires the F11 keydown even while entering native fullscreen;
+        // Firefox delivers F11 normally, so the toggle covers both).
+        if (e.key === "F11") {
+            e.preventDefault();
+            const playbackActive =
+                document.getElementById("tab-playback").classList.contains("active");
+            const target = document.getElementById(
+                playbackActive ? "playback-wrap" : "video-wrap"
+            );
+            if (document.fullscreenElement === target) {
+                document.exitFullscreen();
+            } else if (target) {
+                target.requestFullscreen().catch(function () {});
+            }
+            return;
+        }
         const p = videoPlayer;
         if (p.style.display === "none") return;
         switch (e.key) {
