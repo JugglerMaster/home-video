@@ -145,6 +145,24 @@ To update: run `scripts/deploy.sh` on the NAS, or equivalently `git pull &&
 docker compose up -d --build`. The "update available" banner in the Admin
 tab points at the GitHub Releases page.
 
+### Deployment target
+
+Code is pushed to GitHub (`git@github.com:JugglerMaster/home-video.git`,
+branch `main`) and deployed from **NASOMV** — the OpenMediaVault NAS that
+hosts the library and is the source of truth:
+
+| | |
+|---|---|
+| Host | `dadisc01@nasomv` — LAN `192.168.1.33`, Intel Atom C3558, LAN-only |
+| Checkout | `~/Documents/git/home-video` (no local-only edits; git is the source of truth) |
+| Release path | push to `origin/main`, then `ssh dadisc01@nasomv 'cd ~/Documents/git/home-video && bash scripts/deploy.sh'` — fast-forwards the checkout, rebuilds the image, restarts the container, waits for `/health` |
+| Container | `home-video`, host networking, port `8080`, DB at `/data/home-video.db` |
+| Data volume | `/srv/dev-disk-by-uuid-4dcccb3a-e560-4c0f-8f7e-9aa204169738/storage/docker/home-video:/data` (thumbnails, HLS, audio, YouTube downloads) |
+| Other mounts | `./watch:/media/videos:ro` (source videos), `./config:/config` (`config.json`) |
+
+The heavy conversion work is offloaded to a remote worker — see
+[Remote compute](#remote-compute-opportunistic-remote-conversion) below.
+
 
 ## Remote compute (opportunistic remote conversion)
 
@@ -170,6 +188,14 @@ Enable it in the Admin tab (or `config.json`):
 - When no worker claims within `local_fallback_seconds`, the NAS converts locally as today — unless `local_conversion_allowed` is `false`, in which case the job is kept pending and the NAS never converts locally.
 - Leased jobs whose lease expires are re-queued by a periodic reaper (30 s).
 - The helper binary is in the same image (`home-video-helper`); it shares the same crate/source modules, so ffmpeg args, quality and threads match the NAS exactly.
+
+**Current worker: `ollm`** — the machine at LAN `192.168.1.234`
+(also reachable on Tailscale as `ollm.tailc05f54.ts.net`). It runs the helper
+as the `home-video-helper` systemd service with `--worker-id ollm` (the
+installer's default is `hostname -s`), installed via
+`scripts/install-helper.sh`. The NAS has `remote_compute.enabled: true` and
+`local_conversion_allowed: false`, so **ollm performs all conversion work**;
+the NAS only indexes, streams, and serves.
 
 ## Install the helper
 
