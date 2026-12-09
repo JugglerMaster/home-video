@@ -423,7 +423,6 @@ function renderLibraryCards() {
             navigateToFolder(parseInt(card.dataset.folder));
         });
         card.addEventListener("dragover", function (e) {
-            if (!session.authenticated) return;
             e.preventDefault();
             e.dataTransfer.dropEffect = "move";
             card.classList.add("drop-target");
@@ -1007,7 +1006,6 @@ function renderBreadcrumb() {
         });
     });
 
-    if (!session.authenticated) return;
     // Dropping a video on the breadcrumb bar takes it out of any folder. The
     // whole bar is the drop target (not just the small "Library" button) so
     // the drag has a comfortable zone to land in.
@@ -1074,9 +1072,9 @@ function folderAction(action, id) {
 
 
 
-// Move a video into a folder (folder_id) or out of any folder (null).
+// Move a video into a folder (folder_id) or out of any folder (null). Open to
+// every visitor — the folders hint in index.html is static for the same reason.
 function moveVideoToFolder(videoId, folderId) {
-    if (!session.authenticated) return;
     fetch("/api/videos/" + videoId + "/folder", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1148,7 +1146,6 @@ document.getElementById("bulk-folder-btn").addEventListener("click", function ()
 // Take every selected video out of its folder (unfiled), the inverse of the
 // "New folder from selection" bulk action and of dragging onto the Library bar.
 document.getElementById("bulk-unfile-btn").addEventListener("click", function () {
-    if (!session.authenticated) return;
     const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
     Promise.all(ids.map(function (vid) {
@@ -1646,19 +1643,7 @@ function renderAdmin() {
             dashboard.style.display = "none";
         }
         updateDeleteButtons();
-        updateAuthHint();
     });
-}
-
-// Signed-out visitors can browse but not file videos; the drop zones then
-// refuse the drag (browser no-drop cursor). Explain why instead of letting
-// people guess.
-function updateAuthHint() {
-    const hint = document.querySelector(".folders-hint");
-    if (!hint) return;
-    hint.textContent = session.authenticated
-        ? "Click a folder card to open it. Drag video cards onto a folder card to file them; drop onto the Library bar to take them out."
-        : "Not signed in — open the Admin tab and sign in to file videos (drag cards onto folder cards).";
 }
 
 function renderAdminDashboard() {
@@ -1962,7 +1947,9 @@ function updateDeleteButtons() {
     }
     const unfileBtn = document.getElementById("bulk-unfile-btn");
     if (unfileBtn) {
-        unfileBtn.style.display = isAdmin && selectedIds.size > 0 ? "inline-block" : "none";
+        // Unfiling is a plain move — open to every visitor, like dragging a
+        // card onto the Library bar (only bulk *folder* creation is admin-only).
+        unfileBtn.style.display = selectedIds.size > 0 ? "inline-block" : "none";
     }
     // The import form lives on the Queue tab but is admin-only (the server
     // rejects unauthenticated imports anyway).
@@ -1993,7 +1980,6 @@ function init() {
     fetchJson("/api/session").then(function (j) {
         session = j;
         updateDeleteButtons();
-        updateAuthHint();
     });
 
     const debouncedFilter = AppLogic.debounce(applyFilters, 150);

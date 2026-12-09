@@ -2347,15 +2347,14 @@ async fn delete_folder_post(
 }
 
 /// POST /api/videos/:id/folder → file a video into a folder, or out of any
-/// folder (unfiled) when the body carries `"folder_id": null`.
+/// folder (unfiled) when the body carries `"folder_id": null`. Open to every
+/// visitor — filing is part of browsing; folder create/rename/delete stay
+/// admin-only.
 async fn set_video_folder_post(
     State(state): State<AppState>,
     PathExtract(id): PathExtract<u64>,
     req: Request<Body>,
 ) -> Response {
-    if !is_authenticated(&state, &req) {
-        return json_response(StatusCode::UNAUTHORIZED, json!({"error": "not authenticated"}));
-    }
     let body_bytes = collect_body(req).await;
     let body_str = String::from_utf8_lossy(&body_bytes);
     let body: SetVideoFolderRequest = match serde_json::from_str(&body_str) {
@@ -4824,19 +4823,51 @@ mod tests {
     async fn folder_api_requires_auth_and_rejects_empty_name() {
         let (state, _dir) = authed_db_state();
 
-        // No session -> 401 on every mutating endpoint.
+        // No session -> 401 on folder CRUD (filing videos is open to everyone,
+        // covered by set_video_folder_allows_anonymous).
         let resp = call_api(&state, "POST", "/api/folders", r#"{"name": "X"}"#, "").await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         let resp = call_api(&state, "PUT", "/api/folders/1", r#"{"name": "X"}"#, "").await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         let resp = call_api(&state, "DELETE", "/api/folders/1", "", "").await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        let resp = call_api(&state, "POST", "/api/videos/1/folder", r#"{"folder_id": null}"#, "").await;
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
         // Empty name -> 400.
         let resp = call_api(&state, "POST", "/api/folders", r#"{"name": "   "}"#, "session=tok").await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn set_video_folder_allows_anonymous() {
+        let (state, _dir) = authed_db_state();
+        let vid = insert_sample(&state, "Alpha", "fp-a").await;
+
+        // Admin creates the folder.
+        let resp = call_api(&state, "POST", "/api/folders", r#"{"name": "Kids"}"#, "session=tok").await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let fid = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+
+        // Anonymous visitor files the video.
+        let resp = call_api(
+            &state,
+            "POST",
+            &format!("/api/videos/{vid}/folder"),
+            &format!(r#"{{"folder_id": {fid}}}"#),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let row = state.db.lock().unwrap().as_ref().unwrap().get_video_by_id(vid).unwrap().unwrap();
+        assert_eq!(row.folder_id, Some(fid));
+
+        // And takes it back out, still anonymous.
+        let resp = call_api(&state, "POST", &format!("/api/videos/{vid}/folder"), r#"{"folder_id": null}"#, "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let row = state.db.lock().unwrap().as_ref().unwrap().get_video_by_id(vid).unwrap().unwrap();
+        assert_eq!(row.folder_id, None);
     }
 
     #[tokio::test]
