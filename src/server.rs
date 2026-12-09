@@ -3409,18 +3409,89 @@ async fn audio_file(
 
     match tokio::fs::read(&abs).await {
         Ok(bytes) => {
+            let total = bytes.len() as u64;
             let ct = content_type_for(&rel);
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(CONTENT_TYPE, ct)
-                .body(Body::from(Bytes::from(bytes)))
-                .expect("build response")
+            // Sonos (and most UPnP renderers) stream with HTTP Range requests
+            // and refuse to play a server that ignores them. Serve single
+            // "bytes=" ranges as 206; anything else falls back to a full 200.
+            let range = req
+                .headers()
+                .get(axum::http::header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| parse_byte_range(s, total));
+            match range {
+                Some(Some((start, end))) => {
+                    let end = end.min(total.saturating_sub(1));
+                    let slice = Bytes::copy_from_slice(&bytes[start as usize..=end as usize]);
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(CONTENT_TYPE, ct)
+                        .header("Accept-Ranges", "bytes")
+                        .header("Content-Range", format!("bytes {start}-{end}/{total}"))
+                        .body(Body::from(slice))
+                        .expect("build response")
+                }
+                Some(None) => {
+                    // Unsatisfiable range → 416 per RFC 7233.
+                    Response::builder()
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .header("Content-Range", format!("bytes */{total}"))
+                        .body(Body::empty())
+                        .expect("build response")
+                }
+                // No usable Range header → serve the whole file.
+                None => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, ct)
+                    .header("Accept-Ranges", "bytes")
+                    .body(Body::from(Bytes::from(bytes)))
+                    .expect("build response"),
+            }
         }
         Err(e) => {
             eprintln!("audio file error for {id}: {e}");
             plain(StatusCode::INTERNAL_SERVER_ERROR, "audio file unavailable")
         }
     }
+}
+
+/// Parse a single HTTP Range header value ("bytes=0-999", "bytes=500-",
+/// "bytes=-250") against a known total size.
+///
+/// Returns:
+/// - `Some(Some((start, end)))` — a satisfiable inclusive byte span,
+/// - `Some(None)` — the range is unsatisfiable (→ 416),
+/// - `None` — the header is malformed / multi-range / not a byte range
+///   (per RFC 7233 the header is then ignored and the full body served).
+fn parse_byte_range(header: &str, total: u64) -> Option<Option<(u64, u64)>> {
+    let spec = header.strip_prefix("bytes=")?.trim();
+    // Only single ranges are supported (that is all renderers need).
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    let (start, end) = if start_s.is_empty() {
+        // Suffix range: last N bytes.
+        let n: u64 = end_s.parse().ok()?;
+        if n == 0 || total == 0 {
+            return Some(None);
+        }
+        (total - n.min(total), total - 1)
+    } else {
+        let start: u64 = start_s.parse().ok()?;
+        if start >= total {
+            return Some(None);
+        }
+        let end = match end_s.parse().ok() {
+            Some(e) => e,
+            None => total - 1,
+        };
+        (start, end)
+    };
+    if start > end {
+        return Some(None);
+    }
+    Some(Some((start, end)))
 }
 
 /// Build the router with all routes and middleware.
@@ -5066,5 +5137,23 @@ mod tests {
 
     async fn http_body(resp: Response) -> Vec<u8> {
         resp.into_body().collect().await.map(|c| c.to_bytes()).map(|b| b.to_vec()).unwrap_or_default()
+    }
+
+    #[test]
+    fn parse_byte_range_handles_spec_ranges() {
+        // Inclusive start-end.
+        assert_eq!(parse_byte_range("bytes=0-999", 5000), Some(Some((0, 999))));
+        // Open-ended start → runs to the end.
+        assert_eq!(parse_byte_range("bytes=500-", 5000), Some(Some((500, 4999))));
+        // Suffix range → last N bytes.
+        assert_eq!(parse_byte_range("bytes=-250", 5000), Some(Some((4750, 4999))));
+        // End clamps are the caller's job; parser reports what was asked.
+        assert_eq!(parse_byte_range("bytes=10-99999", 100), Some(Some((10, 99999))));
+        // Unsatisfiable / malformed → inner None (→ 416) or outer None (→ ignore).
+        assert_eq!(parse_byte_range("bytes=5000-6000", 5000), Some(None));
+        assert_eq!(parse_byte_range("bytes=abc-def", 5000), None);
+        assert_eq!(parse_byte_range("bytes=0-1,2-3", 5000), None);
+        assert_eq!(parse_byte_range("items=0-1", 5000), None);
+        assert_eq!(parse_byte_range("bytes=-0", 5000), Some(None));
     }
 }
