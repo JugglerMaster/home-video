@@ -1964,6 +1964,12 @@ function updateDeleteButtons() {
     if (unfileBtn) {
         unfileBtn.style.display = isAdmin && selectedIds.size > 0 ? "inline-block" : "none";
     }
+    // The import form lives on the Queue tab but is admin-only (the server
+    // rejects unauthenticated imports anyway).
+    const queueImport = document.getElementById("queue-import");
+    if (queueImport) {
+        queueImport.style.display = isAdmin ? "block" : "none";
+    }
     updateCastSection();
 }
 

@@ -72,6 +72,14 @@
 
         <section id="tab-queue" class="tab">
             <h2>Queue</h2>
+            <div id="queue-import" style="display:none;">
+                <h3>Import YouTube</h3>
+                <label>YouTube URL
+                    <input id="youtube-url" placeholder="https://www.youtube.com/watch?v=...">
+                </label>
+                <button id="import-btn" type="button">Import</button>
+                <p class="error" id="import-error"></p>
+            </div>
             <p class="placeholder" id="queue-empty">No notification or import activity.</p>
             <ul id="conversion-queue-list"></ul>
         </section>
@@ -227,16 +235,6 @@
             </div>
             <div id="admin-dashboard" style="display:none;">
                 <div id="version-banner" class="banner"></div>
-                <div class="row">
-                    <div class="col">
-                        <h3>Import YouTube</h3>
-                        <label>YouTube URL
-                            <input id="youtube-url" placeholder="https://www.youtube.com/watch?v=...">
-                        </label>
-                        <button id="import-btn" type="button">Import</button>
-                        <p class="error" id="import-error"></p>
-                    </div>
-                </div>
                 <h3>Library</h3>
                 <div id="library-settings" class="settings-group">
                     <div class="settings-row">
