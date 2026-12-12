@@ -101,4 +101,23 @@ assert.deepStrictEqual(logic.folderBreadcrumbChain(folders, 2).map(function (f) 
 assert.deepStrictEqual(logic.folderBreadcrumbChain(folders, 3).map(function (f) { return f.id; }), [3]);
 assert.deepStrictEqual(logic.folderBreadcrumbChain(folders, 999), []);
 
+// --- Drag-and-drop highlight (flicker guard) --------------------------------
+
+// While dragging over a drop target, the browser fires dragleave on the target
+// when the cursor crosses onto one of its children, with relatedTarget = that
+// child. The highlight must stay in that case (else the blue box flickers); it
+// clears only when the cursor truly leaves the subtree or left the window.
+const dropChild = { name: "child" };
+const dropOutside = { name: "outside" };
+// Stub drop target whose contains() is true only for the child.
+const dropTarget = { contains: function (el) { return el === dropChild; } };
+
+// Cursor crossed onto a descendant -> keep the highlight (do NOT clear).
+assert.strictEqual(logic.dropTargetLeaveClears(dropChild, dropTarget), false);
+// Cursor truly left the subtree -> clear.
+assert.strictEqual(logic.dropTargetLeaveClears(dropOutside, dropTarget), true);
+// Pointer left the window (relatedTarget null/undefined) -> clear.
+assert.strictEqual(logic.dropTargetLeaveClears(null, dropTarget), true);
+assert.strictEqual(logic.dropTargetLeaveClears(undefined, dropTarget), true);
+
 console.log("logic.test.js: all assertions passed");

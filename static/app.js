@@ -427,7 +427,12 @@ function renderLibraryCards() {
             e.dataTransfer.dropEffect = "move";
             card.classList.add("drop-target");
         });
-        card.addEventListener("dragleave", function () {
+        card.addEventListener("dragleave", function (e) {
+            // Only clear the highlight when the cursor truly leaves the card.
+            // Crossing onto a child (thumbnail, title, action button) fires
+            // dragleave with relatedTarget = that child; clearing there flickers
+            // the blue box. See AppLogic.dropTargetLeaveClears.
+            if (!AppLogic.dropTargetLeaveClears(e.relatedTarget, card)) return;
             card.classList.remove("drop-target");
         });
         card.addEventListener("drop", function (e) {
@@ -1021,7 +1026,7 @@ function renderBreadcrumb() {
         if (rootCrumb) rootCrumb.classList.add("drop-target");
     });
     el.addEventListener("dragleave", function (e) {
-        if (e.relatedTarget && el.contains(e.relatedTarget)) return;
+        if (!AppLogic.dropTargetLeaveClears(e.relatedTarget, el)) return;
         if (rootCrumb) rootCrumb.classList.remove("drop-target");
     });
     el.addEventListener("drop", function (e) {

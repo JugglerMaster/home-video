@@ -89,10 +89,29 @@ function folderBreadcrumbChain(folders, currentFolder) {
     return chain;
 }
 
+// --- Drag-and-drop highlight -------------------------------------------------
+
+// Should a dragleave clear the drop target's highlight?
+//
+// During a drag, when the cursor crosses from a drop target onto one of its
+// descendant elements (thumbnail, title, an admin action button), the browser
+// fires dragleave on the drop target with relatedTarget set to that child —
+// even though the cursor is still inside the drop target. Clearing the
+// highlight there makes the blue drop-target box flicker.
+//
+// The highlight must only clear when the cursor truly leaves the drop target's
+// subtree, or when the pointer left the window (relatedTarget is null).
+// `dropTarget` is any node exposing contains() — a DOM element in the browser,
+// or a stub in tests.
+function dropTargetLeaveClears(relatedTarget, dropTarget) {
+    if (!relatedTarget) return true;                 // pointer left the window
+    return !dropTarget.contains(relatedTarget);      // true only if it left the subtree
+}
+
 if (typeof window !== "undefined") {
-    window.AppLogic = { DETAIL_HOME, VALID_TABS, restoreSavedTab, homeForTab, persistedHomeForTab, debounce, fitWidth, shouldCenter, folderMatches, childFolders, isDescendantOf, folderBreadcrumbChain };
+    window.AppLogic = { DETAIL_HOME, VALID_TABS, restoreSavedTab, homeForTab, persistedHomeForTab, debounce, fitWidth, shouldCenter, folderMatches, childFolders, isDescendantOf, folderBreadcrumbChain, dropTargetLeaveClears };
 }
 
 if (typeof module !== "undefined" && module.exports) {
-    module.exports = { DETAIL_HOME, VALID_TABS, restoreSavedTab, homeForTab, persistedHomeForTab, debounce, fitWidth, shouldCenter, folderMatches, childFolders, isDescendantOf, folderBreadcrumbChain };
+    module.exports = { DETAIL_HOME, VALID_TABS, restoreSavedTab, homeForTab, persistedHomeForTab, debounce, fitWidth, shouldCenter, folderMatches, childFolders, isDescendantOf, folderBreadcrumbChain, dropTargetLeaveClears };
 }
